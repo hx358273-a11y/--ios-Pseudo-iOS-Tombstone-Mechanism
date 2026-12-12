@@ -94,8 +94,14 @@ impl CgroupV2 {
     }
 
     /// 預設掛載點 `/sys/fs/cgroup`。
+    /// Android 的 cgroup v2 佈局（會自動探索 `uid_*/pid_*` 的真正落點）。
+    ///
+    /// Android 14+（含 HyperOS/Android 16）把 per-uid cgroup 放在
+    /// `/sys/fs/cgroup/apps/uid_<uid>/pid_<pid>`，而不是 `/sys/fs/cgroup/uid_*`。
     pub fn android() -> Self {
-        CgroupV2::new("/sys/fs/cgroup", Box::new(RealCgroupIo))
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let base = discover_base(root).unwrap_or_else(|| root.to_path_buf());
+        CgroupV2::new(base, Box::new(RealCgroupIo))
     }
 
     pub fn root(&self) -> &Path {
@@ -467,5 +473,100 @@ mod tests {
         assert_eq!(pids, vec![12001, 12002]);
         // 不存在的 uid 回空清單（fake 的 list_dir 不報錯）。
         assert!(cg.pids_of_uid(10300).expect("list").is_empty());
+    }
+}
+
+/// 找出真正包含 `uid_*/pid_*/cgroup.freeze` 的目錄。
+///
+/// 依序檢查：`<root>`、`<root>/apps`、`<root>/system`。任何一個目錄底下
+/// 有 `uid_*` → 其內有 `pid_*` → 內含 `cgroup.freeze`，即為 base。
+pub fn discover_base(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = [root.to_path_buf(), root.join("apps"), root.join("system")];
+    for base in candidates {
+        let entries = match std::fs::read_dir(&base) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("uid_") {
+                continue;
+            }
+            let pids = match std::fs::read_dir(entry.path()) {
+                Ok(pids) => pids,
+                Err(_) => continue,
+            };
+            for pid in pids.flatten() {
+                if pid.path().join(FREEZE_FILE).exists() {
+                    return Some(base);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 在 base 底下找一個具體的 `cgroup.freeze` 樣本（probe 回報用）。
+pub fn discover_sample(base: &std::path::Path) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(base).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("uid_") {
+            continue;
+        }
+        for pid in std::fs::read_dir(entry.path()).ok()?.flatten() {
+            let freeze = pid.path().join(FREEZE_FILE);
+            if freeze.exists() {
+                return Some(freeze);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+
+    fn touch_freeze(base: &std::path::Path, uid: u32, pid: i32) {
+        let dir = base.join(format!("uid_{uid}")).join(format!("pid_{pid}"));
+        std::fs::create_dir_all(&dir).expect("目錄");
+        std::fs::write(dir.join(FREEZE_FILE), "0").expect("檔案");
+    }
+
+    #[test]
+    fn discovers_flat_layout() {
+        let root = crate::util::scratch_dir("cgroup_flat");
+        touch_freeze(&root, 10234, 12001);
+        assert_eq!(discover_base(&root), Some(root.clone()));
+        let cg = CgroupV2::new(&root, Box::new(RealCgroupIo));
+        assert_eq!(
+            cg.freeze_path(10234, 12001),
+            root.join("uid_10234").join("pid_12001").join(FREEZE_FILE)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_apps_layout() {
+        // 實機（Android 16）的形狀：/sys/fs/cgroup/apps/uid_*/pid_*
+        let root = crate::util::scratch_dir("cgroup_apps");
+        let apps = root.join("apps");
+        std::fs::create_dir_all(&apps).expect("apps");
+        touch_freeze(&apps, 10360, 5555);
+        assert_eq!(discover_base(&root), Some(apps.clone()));
+        let cg = CgroupV2::new(discover_base(&root).expect("base"), Box::new(RealCgroupIo));
+        assert_eq!(
+            cg.freeze_path(10360, 5555),
+            apps.join("uid_10360").join("pid_5555").join(FREEZE_FILE)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn returns_none_without_freeze_file() {
+        let root = crate::util::scratch_dir("cgroup_empty");
+        std::fs::create_dir_all(root.join("apps").join("uid_1000")).expect("dirs");
+        assert_eq!(discover_base(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

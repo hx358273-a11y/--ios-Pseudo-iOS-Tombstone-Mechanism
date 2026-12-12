@@ -1,5 +1,6 @@
 /* 內建檢查更新：只有使用者按下按鈕才會連網（GitHub Releases API）。
-   隱私：請求會離開裝置，因此不在背景自動執行；失敗一律降級成提示。 */
+   KsuWebUI 的 WebView 對外網 fetch 常被限制，因此先用 ksu.exec 呼叫 curl，
+   失敗才 fallback 到 fetch；任何失敗都只顯示提示，不影響頁面。 */
 (function () {
   const IT = (window.IT = window.IT || {});
   const REPO = 'hx358273-a11y/--ios-Pseudo-iOS-Tombstone-Mechanism';
@@ -19,6 +20,24 @@
     return 0;
   }
 
+  /** 先 curl（root shell），再 fetch。回傳 release JSON。 */
+  async function fetchRelease() {
+    if (IT.core.ksuAvailable && IT.core.ksuAvailable()) {
+      try {
+        const cmd = "curl -sL --connect-timeout 8 --max-time 20 " +
+          "-H 'Accept: application/vnd.github+json' " + API;
+        const out = await IT.core.execRaw(cmd, 25000);
+        if (out && out.trim().startsWith('{')) return JSON.parse(out.trim());
+      } catch (e) { /* 沒有 curl 或逾時 → 換 fetch */ }
+    }
+    const res = await fetch(API, {
+      headers: { Accept: 'application/vnd.github+json' },
+      cache: 'no-store'
+    });
+    if (!res.ok) throw new Error('http ' + res.status);
+    return res.json();
+  }
+
   async function check() {
     const t = IT.i18n.t;
     const out = document.getElementById('update-result');
@@ -28,9 +47,7 @@
     out.textContent = t('update.checking');
     button.disabled = true;
     try {
-      const res = await fetch(API, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
-      if (!res.ok) throw new Error('http ' + res.status);
-      const data = await res.json();
+      const data = await fetchRelease();
       const latest = parseVersion(data.tag_name || data.name);
       const current = parseVersion(IT.state.version || '0.0.0');
       if (!latest) throw new Error('bad tag');

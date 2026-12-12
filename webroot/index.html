@@ -46,6 +46,7 @@
         <button class="chip" data-filter="grace" data-i18n="process.filter_grace">倒數中</button>
         <button class="chip" data-filter="bg" data-i18n="process.filter_bg">背景</button>
         <button class="chip" data-filter="fg" data-i18n="process.filter_fg">前台</button>
+        <button class="chip" data-toggle="system" aria-pressed="false" data-i18n="process.show_system">系統</button>
       </div>
 
       <div id="process-list" class="list" aria-live="polite"></div>
@@ -53,7 +54,7 @@
     </section>
 
     <!-- 分頁 2：白名單 -->
-    <section class="page" id="page-whitelist" data-page="whitelist" hidden>
+    <section class="page" id="page-whitelist" data-page="whitelist" aria-hidden="true">
       <div class="page-head">
         <h1 data-i18n="nav.whitelist">白名單</h1>
         <span id="wl-total" class="sb-text"></span>
@@ -87,7 +88,7 @@
     </section>
 
     <!-- 分頁 3：設定 -->
-    <section class="page" id="page-settings" data-page="settings" hidden>
+    <section class="page" id="page-settings" data-page="settings" aria-hidden="true">
       <div class="page-head">
         <h1 data-i18n="nav.settings">設定</h1>
       </div>

@@ -220,7 +220,30 @@
     return node;
   }
 
+  /** 直接執行 shell 命令並回傳 stdout（update.js 的 curl 用）。 */
+  function execRaw(command, timeoutMs) {
+    if (!ksuAvailable()) return Promise.reject(new Error('no ksu'));
+    return new Promise((resolve, reject) => {
+      const cbName = '__itomb_raw_' + ++seq + '_' + Date.now();
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { delete window[cbName]; } catch (e) { window[cbName] = undefined; }
+        fn(value);
+      };
+      const timer = setTimeout(() => finish(reject, new Error('timeout')), timeoutMs || 20000);
+      window[cbName] = (errno, stdout) => {
+        if (errno) finish(reject, new Error('errno ' + errno));
+        else finish(resolve, String(stdout || ''));
+      };
+      try { window.ksu.exec(command, '{}', cbName); }
+      catch (e) { finish(reject, e); }
+    });
+  }
+
   function isMock() { return !ksuAvailable(); }
 
-  IT.core = { execCmd, call, toast, fmtBytesKB, fmtDuration, el, isMock, ksuAvailable, t };
+  IT.core = { execCmd, call, execRaw, toast, fmtBytesKB, fmtDuration, el, isMock, ksuAvailable, t };
 })();

@@ -25,13 +25,15 @@
 
   function applySettings(settings) {
     ui.settings = settings;
-    const lang = (settings.ui && settings.ui.language) || 'auto';
+    const ui = settings.ui || {};
+    const lang = ui.language || 'auto';
     IT.state.lang = lang;
     IT.i18n.setLang(lang === 'auto' ? IT.i18n.detect() : lang);
     highlight('lang-select', 'lang', lang === 'auto' ? IT.i18n.lang : lang);
-    highlight('mode-select', 'mode', settings.mode);
-    IT.state.mode = settings.mode;
-    const glass = !(settings.ui && settings.ui.liquid_glass === false);
+    const mode = settings.mode || 'monitor_only';
+    highlight('mode-select', 'mode', mode);
+    IT.state.mode = mode;
+    const glass = ui.liquid_glass !== false;
     IT.state.glass = glass;
     document.body.classList.toggle('glass-off', !glass);
     const glassToggle = document.getElementById('glass-toggle');
@@ -39,14 +41,16 @@
 
     const range = document.getElementById('grace-range');
     const output = document.getElementById('grace-value');
-    if (range) range.value = String(settings.grace_seconds);
-    if (output) output.textContent = settings.grace_seconds + 's';
+    const grace = Number(settings.grace_seconds) || 10;
+    if (range) range.value = String(grace);
+    if (output) output.textContent = grace + 's';
 
-    setChecked('se-enabled', settings.smart_exemption && settings.smart_exemption.enabled);
-    setChecked('se-audio', settings.smart_exemption && settings.smart_exemption.audio_playing);
-    setChecked('se-wake', settings.smart_exemption && settings.smart_exemption.wakelock_held);
-    setChecked('se-overlay', settings.smart_exemption && settings.smart_exemption.overlay_or_pip);
-    renderModeHint(settings.mode);
+    const se = settings.smart_exemption || {};
+    setChecked('se-enabled', se.enabled);
+    setChecked('se-audio', se.audio_playing);
+    setChecked('se-wake', se.wakelock_held);
+    setChecked('se-overlay', se.overlay_or_pip);
+    renderModeHint(mode);
   }
 
   function setChecked(id, value) {

@@ -55,6 +55,8 @@ pub struct CgroupInfo {
     pub freeze_file: Option<String>,
     pub freezer_available: bool,
     pub sample_pid_path: Option<String>,
+    /// 真正包含 `uid_*/pid_*/cgroup.freeze` 的目錄（可能是 `<root>/apps`）。
+    pub cgroup_freeze_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +66,8 @@ pub struct BinderInfo {
     pub freeze_ioctl: u32,
     pub get_info_ioctl: u32,
     pub freeze_supported: bool,
+    /// `BINDER_FREEZE` 探測到的 errno（EINVAL/EAGAIN 都代表 ioctl 被認得）。
+    pub freeze_errno: Option<i32>,
     pub get_info_supported: bool,
     /// 對「不存在的 binder_proc」探測到的 errno（`EINVAL` 代表 ioctl 本身可用）。
     pub errno_probe: BinderErrno,
@@ -139,8 +143,12 @@ pub struct Facts {
     pub info_errno: Option<i32>,
     /// 同上，legacy 常數。
     pub info_errno_legacy: Option<i32>,
+    /// `BINDER_FREEZE` 探測到的 errno。
+    pub freeze_errno: Option<i32>,
     /// `cgroup.freeze` 是否真的存在（以某個 pid 目錄為樣本）。
     pub cgroup_freeze_present: bool,
+    /// 真正包含 `uid_*/pid_*/cgroup.freeze` 的目錄（可能是 `<root>/apps`）。
+    pub cgroup_freeze_base: Option<String>,
     pub sample_pid_path: Option<String>,
     pub settings_value: Option<String>,
     pub device_config_value: Option<String>,
@@ -290,13 +298,17 @@ pub fn decide(facts: &Facts, selftest: &SelfTest) -> ProbeVerdict {
     let mounts = parse_mountinfo(&facts.mountinfo);
     let cgroup2 = mounts.cgroup2_root.is_some() && facts.cgroup_freeze_present;
     let cgroup1 = mounts.cgroup_v1_freezer_root.is_some();
-    let binder_ok = facts.binder_opened.is_some() && info_ioctl_supported(facts);
+    let binder_ok = facts.binder_opened.is_some()
+        && info_ioctl_supported(facts)
+        && freeze_ioctl_supported(facts);
     let mut reasons: Vec<String> = Vec::new();
 
     if facts.binder_opened.is_none() {
         reasons.push("找不到可開啟的 binder 裝置（/dev/binder 或 /dev/binderfs/binder）".into());
     } else if !info_ioctl_supported(facts) {
         reasons.push("BINDER_GET_FROZEN_INFO 不受支援（ENOTTY/ENOSYS 或未探測）".into());
+    } else if !freeze_ioctl_supported(facts) {
+        reasons.push("BINDER_FREEZE 不受支援（ENOTTY/ENOSYS 或未探測）".into());
     }
     if !facts.cgroup_freeze_present {
         reasons.push("找不到可寫的 cgroup.freeze".into());
@@ -322,6 +334,11 @@ pub fn decide(facts: &Facts, selftest: &SelfTest) -> ProbeVerdict {
         monitor_only_forced: forced,
         reasons,
     }
+}
+
+fn freeze_ioctl_supported(facts: &Facts) -> bool {
+    // EINVAL（沒有 binder_proc）與 EAGAIN（有待處理交易）都代表 ioctl 存在。
+    errno_is_supported(facts.freeze_errno)
 }
 
 fn info_ioctl_supported(facts: &Facts) -> bool {
@@ -403,17 +420,18 @@ pub fn build_report(facts: &Facts, selftest: &SelfTest, now_ms: u64) -> ProbeRep
             },
             freezer_available: facts.cgroup_freeze_present,
             sample_pid_path: facts.sample_pid_path.clone(),
+            cgroup_freeze_base: facts.cgroup_freeze_base.clone(),
         },
         binder: BinderInfo {
             devices: facts.binder_devices.clone(),
             opened: facts.binder_opened.clone(),
             freeze_ioctl,
             get_info_ioctl: info_ioctl,
-            freeze_supported: info_ioctl_supported(facts)
-                && verdict.engine_recommended != EngineKind::None,
+            freeze_supported: freeze_ioctl_supported(facts),
             get_info_supported: info_ioctl_supported(facts),
+            freeze_errno: facts.freeze_errno,
             errno_probe: BinderErrno {
-                freeze: None,
+                freeze: facts.freeze_errno,
                 get_info: facts.info_errno,
             },
         },
@@ -664,26 +682,18 @@ pub fn collect(shell: &dyn Shell, root_state: &RootState) -> Facts {
         // pid 1 幾乎不可能有 binder_proc → EINVAL 即代表 ioctl 可用。
         facts.info_errno = probe_info(&real, INFO_PRIMARY);
         facts.info_errno_legacy = probe_info(&real, INFO_LEGACY);
+        facts.freeze_errno = probe_freeze(&real, FREEZE_PRIMARY);
     }
 
-    // cgroup 樣本：找第一個 uid_*/pid_*/cgroup.freeze。
+    // cgroup 樣本：Android 14+ 的 per-uid cgroup 可能在 `<root>/apps` 底下，
+    // 因此用共用的 discover_base() 而不是硬找 `<root>/uid_*`（實機踩過）。
     if let Some(root) = parse_mountinfo(&facts.mountinfo).cgroup2_root {
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            'outer: for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("uid_") {
-                    continue;
-                }
-                if let Ok(pids) = std::fs::read_dir(entry.path()) {
-                    for pid_dir in pids.flatten() {
-                        let freeze = pid_dir.path().join("cgroup.freeze");
-                        if freeze.exists() {
-                            facts.cgroup_freeze_present = true;
-                            facts.sample_pid_path = Some(freeze.to_string_lossy().into_owned());
-                            break 'outer;
-                        }
-                    }
-                }
+        let root_path = std::path::Path::new(&root);
+        if let Some(base) = crate::freezer::cgroup_v2::discover_base(root_path) {
+            facts.cgroup_freeze_present = true;
+            facts.cgroup_freeze_base = Some(base.to_string_lossy().into_owned());
+            if let Some(sample) = crate::freezer::cgroup_v2::discover_sample(&base) {
+                facts.sample_pid_path = Some(sample.to_string_lossy().into_owned());
             }
         }
     }
@@ -707,6 +717,21 @@ pub fn collect(shell: &dyn Shell, root_state: &RootState) -> Facts {
         .map(|out| out.stdout.trim().to_string())
         .filter(|text| !text.is_empty() && text != "null");
     facts
+}
+
+/// 對不存在的 pid 探測 `BINDER_FREEZE`，回傳 errno。
+///
+/// EINVAL 是「有這個 ioctl，但沒有對應的 binder_proc」；這正是我們要的訊號。
+fn probe_freeze(backend: &dyn BinderBackend, cmd: u32) -> Option<i32> {
+    let info = crate::freezer::binder::FreezeInfo {
+        pid: 0x7fff_fffe,
+        enable: 1,
+        timeout_ms: 0,
+    };
+    match backend.freeze(cmd, &info) {
+        Ok(()) => Some(0),
+        Err(err) => err.raw_os_error(),
+    }
 }
 
 /// 對不存在的 pid 探測 `BINDER_GET_FROZEN_INFO`，回傳 errno。
@@ -823,7 +848,9 @@ mod tests {
             binder_opened: Some("/dev/binder".into()),
             info_errno: Some(libc::EINVAL),
             info_errno_legacy: None,
+            freeze_errno: Some(libc::EINVAL),
             cgroup_freeze_present: true,
+            cgroup_freeze_base: Some("/sys/fs/cgroup".into()),
             sample_pid_path: Some("/sys/fs/cgroup/uid_10234/pid_12001/cgroup.freeze".into()),
             settings_value: Some("disabled".into()),
             device_config_value: Some("false".into()),

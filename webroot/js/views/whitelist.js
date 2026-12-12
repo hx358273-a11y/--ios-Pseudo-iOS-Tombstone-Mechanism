@@ -159,7 +159,7 @@
     ui.data = data;
     ui.apps = apps.entries || [];
     const total = document.getElementById('wl-total');
-    if (total) total.textContent = t('whitelist.total', { n: (data.counts && data.counts.custom) || 0 });
+    if (total) total.textContent = t('whitelist.total', { n: (data && data.counts && data.counts.custom) || 0 });
     renderCandidates();
     renderCustom();
     renderRoot();

@@ -15,8 +15,12 @@
     current = Math.max(0, Math.min(pages.length - 1, index));
     const track = document.getElementById('track');
     track.style.transform = 'translate3d(' + (-100 / 3 * current) + '%,0,0)';
+    // 不要用 hidden（display:none）切換：.track 是 flex，隱藏任一頁會讓版面塌陷，
+    // 剩下的頁面只佔 1/3 寬，看起來就是「空白頁」。改用 aria-hidden + 位移。
     for (const page of document.querySelectorAll('.page')) {
-      page.hidden = page.dataset.page !== pages[current];
+      const active = page.dataset.page === pages[current];
+      page.hidden = false;
+      page.setAttribute('aria-hidden', String(!active));
     }
     const pill = document.getElementById('pill');
     pill.style.left = 'calc(' + (100 / 3 * current) + '% + 4px)';
@@ -48,6 +52,9 @@
       else if (issue.code === 'safe_mode') add(t('banner.safe_mode', { reason: issue.message }), true);
     }
     if (daemon.mode === 'monitor_only') add(t('banner.monitor'), false);
+    // 把橫幅高度寫進 CSS 變數，讓 .page 的 padding-top 跟著變（避免遮住標題）。
+    const height = box.children.length ? box.getBoundingClientRect().height + 12 : 0;
+    document.body.style.setProperty('--banner-h', height + 'px');
   }
 
   function renderStatus(status) {
@@ -108,7 +115,7 @@
       await loadPageData();
     } catch (e) {
       // 單頁失敗不應讓整個 WebUI 變空白：在該頁顯示原因。
-      const page = document.querySelector('.page:not([hidden])');
+      const page = document.querySelector('.page[aria-hidden="false"]');
       if (page && !page.querySelector('.page-error')) {
         const box = document.createElement('p');
         box.className = 'banner error page-error';
@@ -156,7 +163,15 @@
     search.addEventListener('input', () => IT.views.process.setSearch(search.value));
     document.getElementById('process-filters').addEventListener('click', (ev) => {
       const chip = ev.target.closest('.chip');
-      if (chip) IT.views.process.setFilter(chip.dataset.filter);
+      if (!chip) return;
+      if (chip.dataset.toggle === 'system') {
+        const on = chip.getAttribute('aria-pressed') !== 'true';
+        chip.setAttribute('aria-pressed', String(on));
+        chip.classList.toggle('active', on);
+        IT.views.process.setShowSystem(on);
+        return;
+      }
+      if (chip.dataset.filter) IT.views.process.setFilter(chip.dataset.filter);
     });
     for (const seg of document.querySelectorAll('#page-process .seg[data-view]')) {
       seg.addEventListener('click', () => IT.views.process.setView(seg.dataset.view));
@@ -177,6 +192,15 @@
   }
 
   /* ---------------------------------------------------------- 啟動 --- */
+  // 任何未捕捉的錯誤都在畫面上留痕，避免「空白頁」沒有線索。
+  window.addEventListener('error', (ev) => {
+    IT.core.toast('JS: ' + (ev.message || 'unknown'), true);
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason);
+    IT.core.toast('Promise: ' + reason, true);
+  });
+
   async function boot() {
     let savedLang = 'auto';
     try { savedLang = localStorage.getItem('itomb.lang') || 'auto'; } catch (e) {}

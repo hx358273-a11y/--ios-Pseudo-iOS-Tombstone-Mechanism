@@ -3,7 +3,21 @@
   const IT = (window.IT = window.IT || {});
   const { el, call, fmtBytesKB, fmtDuration, t } = IT.core;
 
-  const ui = { view: 'grouped', filter: 'all', search: '', limit: 50, expanded: new Set(), apps: [], procs: [] };
+  const ui = {
+    view: 'grouped', filter: 'all', search: '', limit: 50, showSystem: false,
+    expanded: new Set(), apps: [], procs: []
+  };
+
+  // 系統/核心保護的 App 預設不再列出（實機上整頁都是 com.android.*）。
+  const SYSTEM_SOURCES = new Set([
+    'system_flag', 'system_path', 'protected_core_list', 'protected_vendor',
+    'vendor_prefix', 'dynamic_role'
+  ]);
+
+  function isSystemApp(app) {
+    const sources = app.protection_sources || [];
+    return sources.some((source) => SYSTEM_SOURCES.has(source));
+  }
 
   const STATE_TAG = {
     frozen: ['process.tag_frozen', 'frozen'],
@@ -29,6 +43,7 @@
   }
 
   function matches(app) {
+    if (!ui.showSystem && isSystemApp(app)) return false;
     if (ui.search) {
       const needle = ui.search.toLowerCase();
       const hay = (app.package + ' ' + (app.label || '')).toLowerCase();
@@ -206,6 +221,11 @@
       for (const chip of document.querySelectorAll('#process-filters .chip')) {
         chip.classList.toggle('active', chip.dataset.filter === filter);
       }
+      render();
+    },
+    setShowSystem(on) {
+      ui.showSystem = !!on;
+      ui.limit = 50;
       render();
     },
     setSearch(text) {
