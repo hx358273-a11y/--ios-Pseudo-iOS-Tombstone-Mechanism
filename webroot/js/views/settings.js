@@ -24,16 +24,18 @@
   }
 
   function applySettings(settings) {
+    // 注意：不能把區域變數取名 `ui`——它會遮蔽模組層的 `ui`，而 `ui.settings = ...`
+    // 在宣告前就執行，直接觸發 TDZ 錯誤（實機：Cannot access 'ui' before initialization）。
     ui.settings = settings;
-    const ui = settings.ui || {};
-    const lang = ui.language || 'auto';
+    const uiCfg = settings.ui || {};
+    const lang = uiCfg.language || 'auto';
     IT.state.lang = lang;
     IT.i18n.setLang(lang === 'auto' ? IT.i18n.detect() : lang);
     highlight('lang-select', 'lang', lang === 'auto' ? IT.i18n.lang : lang);
     const mode = settings.mode || 'monitor_only';
     highlight('mode-select', 'mode', mode);
     IT.state.mode = mode;
-    const glass = ui.liquid_glass !== false;
+    const glass = uiCfg.liquid_glass !== false;
     IT.state.glass = glass;
     document.body.classList.toggle('glass-off', !glass);
     const glassToggle = document.getElementById('glass-toggle');

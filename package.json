@@ -1,0 +1,12 @@
+{
+  "name": "itombstone-pro-webui-tests",
+  "private": true,
+  "version": "2.0.2",
+  "description": "WebUI smoke tests (jsdom) for iTombstone Pro",
+  "scripts": {
+    "test:webui": "node tests/webui_smoke.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^24.1.0"
+  }
+}

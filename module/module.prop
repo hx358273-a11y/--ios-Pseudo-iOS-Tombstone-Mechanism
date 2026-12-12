@@ -1,6 +1,6 @@
 id=itombstone_pro
 name=iTombstone Pro
-version=v2.0.1
-versionCode=20001
+version=v2.0.2
+versionCode=20002
 author=zako~
 description=偽-iOS 內核級墓碑：以 Binder freeze + cgroup v2 freezer 凍結退到後台的第三方 App。預設僅監控，任何時刻都能完整解凍。

@@ -16,6 +16,18 @@ permissions:
   contents: write
 
 jobs:
+  webui-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install jsdom
+        run: npm install --no-audit --no-fund
+      - name: WebUI smoke test
+        run: node tests/webui_smoke.mjs
+
   build:
     runs-on: ubuntu-latest
     steps:

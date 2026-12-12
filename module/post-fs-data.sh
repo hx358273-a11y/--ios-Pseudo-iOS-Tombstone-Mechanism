@@ -27,7 +27,7 @@ NOW=$(date +%s 2>/dev/null)
 [ -z "$NOW" ] && NOW=0
 NOW=$((NOW * 1000))
 
-printf '%s|%s|%s\n' "$COUNT" "$NOW" "2.0.1" > "$GUARD" 2>/dev/null
+printf '%s|%s|%s\n' "$COUNT" "$NOW" "2.0.2" > "$GUARD" 2>/dev/null
 chmod 0600 "$GUARD" 2>/dev/null
 
 # 連續未穩定達門檻 → 留下安全模式標記（daemon 啟動時會讀）
