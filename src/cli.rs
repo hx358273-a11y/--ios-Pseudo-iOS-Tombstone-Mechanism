@@ -64,6 +64,7 @@ pub enum Command {
     ListProcesses { filter: ProcFilter },
     ListProtected,
     ListWhitelist,
+    ListCandidates { query: Option<String> },
     ToggleWhitelist { package: String },
     ToggleRootInherit { package: String, enabled: bool },
     SetMode { mode: Mode },
@@ -86,6 +87,7 @@ impl Command {
             Command::ListProcesses { .. } => "list_processes",
             Command::ListProtected => "list_protected",
             Command::ListWhitelist => "list_whitelist",
+            Command::ListCandidates { .. } => "list_candidates",
             Command::ToggleWhitelist { .. } => "toggle_whitelist",
             Command::ToggleRootInherit { .. } => "toggle_root_inherit",
             Command::SetMode { .. } => "set_mode",
@@ -146,6 +148,7 @@ pub const USAGE: &str = "\
   list-apps [--filter all|frozen|whitelist]
   list-processes [--filter all|frozen]
   list-protected | list-whitelist
+  list-candidates [query]
   toggle-whitelist <package>
   toggle-root-inherit <package> <true|false>
   set-mode <active|monitor_only|paused>
@@ -207,6 +210,14 @@ pub fn parse(args: &[String]) -> Result<Parsed> {
         "list-whitelist" => {
             expect_no_args(rest, "list-whitelist")?;
             Command::ListWhitelist
+        }
+        "list-candidates" => {
+            if rest.len() > 1 {
+                return Err(usage_error("list-candidates 最多一個查詢字串"));
+            }
+            Command::ListCandidates {
+                query: rest.first().map(|value| (*value).to_string()),
+            }
         }
         "toggle-whitelist" => {
             let package = one_arg(rest, "toggle-whitelist")?;
@@ -420,6 +431,10 @@ pub fn to_request(command: &Command, id: &str, dry_run: bool) -> Option<Request>
         | Command::ListWhitelist
         | Command::Version
         | Command::Probe { .. } => json!({}),
+        Command::ListCandidates { query } => match query {
+            Some(query) => json!({ "query": query }),
+            None => json!({}),
+        },
         Command::ListApps { filter } => json!({ "filter": filter.as_str() }),
         Command::ListProcesses { filter } => json!({ "filter": filter.as_str() }),
         Command::ToggleWhitelist { package } => json!({ "package": package }),
@@ -898,6 +913,24 @@ mod tests {
     }
 
     #[test]
+    fn list_candidates_builds_request() {
+        let parsed = parse_ok(&["list-candidates", "jp"]);
+        assert_eq!(
+            parsed.command,
+            Command::ListCandidates {
+                query: Some("jp".to_string())
+            }
+        );
+        let request = to_request(&parsed.command, "t", false).expect("請求");
+        assert_eq!(request.cmd, "list_candidates");
+        assert_eq!(request.args["query"], json!("jp"));
+        // 沒給查詢字串 → 空 args
+        let parsed = parse_ok(&["list-candidates"]);
+        let request = to_request(&parsed.command, "t", false).expect("請求");
+        assert_eq!(request.args, json!({}));
+    }
+
+    #[test]
     fn offline_commands_have_no_request() {
         assert!(to_request(&Command::Version, "r", false).is_none());
         assert!(to_request(&Command::Probe { deep: false }, "r", false).is_none());
@@ -1001,7 +1034,7 @@ mod tests {
             assert!(value.get(key).is_some(), "缺少 {key}");
         }
         assert_eq!(value["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(value["version_code"], json!(20_002u32));
+        assert_eq!(value["version_code"], json!(20_003u32));
         assert_eq!(value["daemon_schema_version"], json!(2));
     }
 

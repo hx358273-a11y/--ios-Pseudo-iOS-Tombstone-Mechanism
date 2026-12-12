@@ -3,10 +3,21 @@
   const IT = (window.IT = window.IT || {});
   const { el, call, t } = IT.core;
 
-  const ui = { data: null, apps: [], search: '', busy: false };
+  const ui = { data: null, apps: [], candidates: [], search: '', busy: false };
 
+  /* 候選來源：後端的「已安裝第三方 App」（list-candidates），不是掃描快照，
+     否則沒在跑的 App（例如 LINE）永遠搜不到。 */
   function installedThirdParty() {
-    return (ui.apps || []).filter((app) => !app.is_whitelisted);
+    const labels = new Map((ui.apps || []).map((app) => [app.package, app.label]));
+    return (ui.candidates || [])
+      .filter((entry) => entry && entry.installed !== false)
+      .map((entry) => ({
+        package: entry.package,
+        label: entry.label || labels.get(entry.package) || entry.package,
+        is_whitelisted: !!entry.is_whitelisted,
+        installed: true
+      }))
+      .filter((entry) => !entry.is_whitelisted);
   }
 
   function renderCandidates() {
@@ -98,16 +109,22 @@
       input.type = 'checkbox';
       input.checked = entry.inherit !== false;
       input.addEventListener('change', async () => {
-        if (!input.checked && !window.confirm(t('whitelist.risk'))) {
-          input.checked = true;
-          return;
+        const wanted = input.checked;
+        if (!wanted) {
+          const ok = await IT.core.confirm(t('whitelist.risk'));
+          if (!ok) { input.checked = true; return; }
         }
+        input.disabled = true;
         try {
-          await call(['toggle-root-inherit', entry.package, String(input.checked)]);
+          const result = await call(['toggle-root-inherit', entry.package, String(wanted)]);
+          entry.inherit = result.root_inherit_after !== false;
           IT.core.toast(t('common.success'));
+          await refresh();
         } catch (e) {
-          input.checked = !input.checked;
+          input.checked = wanted === false;
           IT.core.toast(t('common.failed', { msg: e.message }), true);
+        } finally {
+          input.disabled = false;
         }
       });
       label.appendChild(input);
@@ -152,12 +169,14 @@
   }
 
   async function load() {
-    const [data, apps] = await Promise.all([
+    const [data, apps, candidates] = await Promise.all([
       call(['list-whitelist']),
-      call(['list-apps'])
+      call(['list-apps']),
+      call(['list-candidates']).catch(() => ({ entries: [] }))
     ]);
     ui.data = data;
-    ui.apps = apps.entries || [];
+    ui.apps = (apps && apps.entries) || [];
+    ui.candidates = (candidates && candidates.entries) || [];
     const total = document.getElementById('wl-total');
     if (total) total.textContent = t('whitelist.total', { n: (data && data.counts && data.counts.custom) || 0 });
     renderCandidates();

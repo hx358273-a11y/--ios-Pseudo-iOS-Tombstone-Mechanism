@@ -67,12 +67,16 @@ window.ksu = {
     if (name.includes('about.json')) return;
     const cmd = (name.match(/itombstoned'?\s+'?([a-z-]+)/) || [])[1] || '';
     switch (cmd) {
-      case 'status': payload = envelope({ daemon: { pid: 1, status: 'running', version: '2.0.2', started_ts_ms: now, uptime_ms: 1000, mode: 'monitor_only', safe_mode: false, safe_mode_reason: null, boot_guard_count: 0, watchdog_ok: true, guardian_alive: true, config_error: null }, engine: { kind: 'cgroup_v2_binder', available: true, detail: {} }, frozen: { app_count: 0, proc_count: 0, rss_kb_total: 0, entries: [] }, stats: { freeze_count: 0, unfreeze_count: 0, freeze_fail_count: 0, wake_count_total: 0, wake_by_reason: {}, est_saved_cpu_ms: 0, estimation_note: '估計' }, protection: { root_provider: 'kernelsu', root_inherit_count: 2, root_list_unavailable: false, root_list_error: null, user_whitelist_count: 0, core_protected_count: 18, vendor_protected_count: 12 }, issues: [], monitor: { would_freeze_count: 1 } }); break;
+      case 'status': payload = envelope({ daemon: { pid: 1, status: 'running', version: '2.0.3', started_ts_ms: now, uptime_ms: 1000, mode: 'monitor_only', safe_mode: false, safe_mode_reason: null, boot_guard_count: 0, watchdog_ok: true, guardian_alive: true, config_error: null }, engine: { kind: 'cgroup_v2_binder', available: true, detail: {} }, frozen: { app_count: 0, proc_count: 0, rss_kb_total: 0, entries: [] }, stats: { freeze_count: 0, unfreeze_count: 0, freeze_fail_count: 0, wake_count_total: 0, wake_by_reason: {}, est_saved_cpu_ms: 0, estimation_note: '估計' }, protection: { root_provider: 'kernelsu', root_inherit_count: 2, root_list_unavailable: false, root_list_error: null, user_whitelist_count: 0, core_protected_count: 18, vendor_protected_count: 12 }, issues: [], monitor: { would_freeze_count: 1 } }); break;
       case 'list-apps': payload = envelope({ filter: 'all', total: apps.length, generated_ts_ms: now, entries: apps }); break;
       case 'list-processes': payload = envelope({ filter: 'all', total: 1, generated_ts_ms: now, entries: [{ package: 'com.example.game', uid: 10234, pid: 12001, process_name: 'com.example.game', oom_score_adj: 950, rss_kb: 8192, frozen: false }] }); break;
+      case 'list-candidates': payload = envelope({ query: '', total: 2, source: 'installed_third_party', entries: [
+        { package: 'com.example.game', label: 'Game', uid: 10234, app_id: 10234, user_id: 0, installed: true, is_whitelisted: false, is_system: false },
+        { package: 'jp.naver.line.android', label: 'jp.naver.line.android', uid: 10236, app_id: 10236, user_id: 0, installed: true, is_whitelisted: false, is_system: false }
+      ] }); break;
       case 'list-whitelist': payload = envelope({ custom: [{ package: 'jp.naver.line.android', installed: true, note: '', source: 'user' }], root_inherit: [{ package: 'com.example.rooted', uid: 10235, installed: true, inherit: true, waived: false }], extra_protect: { packages: [], uids: [] }, vendor_waived: [], counts: { custom: 1, root_inherit: 1, uninstalled: 0, uid_only: 0 } }); break;
       case 'get-config': payload = envelope({ settings }); break;
-      case 'version': payload = envelope({ name: 'iTombstone Pro', version: '2.0.2', version_code: 20002, build_target: 'musl', daemon_schema_version: 2, rules_version: 3 }); break;
+      case 'version': payload = envelope({ name: 'iTombstone Pro', version: '2.0.3', version_code: 20002, build_target: 'musl', daemon_schema_version: 2, rules_version: 3 }); break;
       case 'list-protected': payload = envelope({ readonly: true, counts: { core: 1, vendor: 1, dynamic: 2, root_eco: 1, self: 1, managers: 1 }, core: [{ package: 'com.android.systemui', reason: 'core' }], vendor: [{ prefix: 'com.xiaomi.', reason: 'vendor_prefix' }], root_eco: [], dynamic: ['ime'], managers: [], self_packages: [] }); break;
       default: payload = envelope({ mock: true, cmd });
     }
@@ -108,13 +112,20 @@ check('白名單頁可見', wl.getAttribute('aria-hidden') === 'false');
 check('白名單有資料', doc.getElementById('wl-custom').children.length > 0, 'items=' + doc.getElementById('wl-custom').children.length);
 check('白名單無頁內錯誤', !doc.querySelector('.page-error'));
 
+const wlSearch = doc.getElementById('wl-search');
+wlSearch.value = 'jp';
+wlSearch.dispatchEvent(new window.Event('input'));
+await sleep(150);
+const candidates = doc.getElementById('wl-candidates');
+check('未執行的 App 也搜得到', candidates.textContent.includes('jp.naver.line.android'), candidates.textContent.slice(0, 80));
+
 // 切到設定
 window.IT.app.goPage(2);
 await sleep(400);
 const st = doc.getElementById('page-settings');
 check('設定頁可見', st.getAttribute('aria-hidden') === 'false');
 check('作者已渲染', (doc.getElementById('about-author').textContent || '').trim() === 'zako~', doc.getElementById('about-author').textContent);
-check('版本已渲染', (doc.getElementById('about-version').textContent || '').trim() === '2.0.2', doc.getElementById('about-version').textContent);
+check('版本已渲染', (doc.getElementById('about-version').textContent || '').trim() === '2.0.3', doc.getElementById('about-version').textContent);
 check('欄位有值（非 —）', doc.getElementById('about-version').textContent !== '—');
 check('設定無頁內錯誤', !doc.querySelector('.page-error'), doc.querySelector('.page-error') ? doc.querySelector('.page-error').textContent : '');
 

@@ -35,6 +35,7 @@ impl Daemon {
             "list_processes" => Ok(self.list_processes_json(request)),
             "list_protected" => Ok(self.list_protected_json()),
             "list_whitelist" => Ok(self.list_whitelist_json()),
+            "list_candidates" => Ok(self.list_candidates_json(request)),
             "events_tail" => Ok(self.events_tail_json(request)),
             "get_config" => self.get_config_json(request),
             "toggle_whitelist" => self.toggle_whitelist_json(request),
@@ -293,6 +294,58 @@ impl Daemon {
             "dynamic": self.core.dynamic_roles,
             "managers": managers,
             "self_packages": self.core.self_packages,
+        })
+    }
+
+    /// 可加入白名單的候選（**已安裝的第三方 App**，不要求正在執行）。
+    ///
+    /// 實機回報：白名單頁只從 `list_apps`（掃描快照）取候選，所以沒在跑的 App
+    /// （例如 LINE）完全搜不到。這裡改用安裝清單（`PkgIndex.third_party()`）。
+    fn list_candidates_json(&self, request: &Request) -> Value {
+        let query = request.arg_str("query").unwrap_or("").to_lowercase();
+        let whitelisted: std::collections::HashSet<&str> = self
+            .whitelist
+            .apps
+            .iter()
+            .filter(|(_, entry)| entry.whitelist)
+            .map(|(package, _)| package.as_str())
+            .collect();
+        let mut entries: Vec<Value> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut packages = self.pkg.third_party();
+        packages.sort_by(|a, b| a.package.cmp(&b.package));
+        for entry in packages {
+            if !seen.insert(entry.package.as_str()) {
+                continue;
+            }
+            if !query.is_empty() && !entry.package.to_lowercase().contains(&query) {
+                continue;
+            }
+            let label = self
+                .records
+                .get(&entry.package)
+                .and_then(|record| record.label.clone())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| entry.package.clone());
+            entries.push(json!({
+                "package": entry.package,
+                "label": label,
+                "uid": entry.uid,
+                "app_id": entry.app_id,
+                "user_id": entry.user_id,
+                "installed": true,
+                "is_whitelisted": whitelisted.contains(entry.package.as_str()),
+                "is_system": false,
+            }));
+            if entries.len() >= 500 {
+                break;
+            }
+        }
+        json!({
+            "query": query,
+            "total": entries.len(),
+            "entries": entries,
+            "source": "installed_third_party",
         })
     }
 
@@ -1125,6 +1178,27 @@ mod tests {
         assert_eq!(value["count"], json!(3));
         assert_eq!(value["lines"][2]["ts_ms"], json!(4));
         assert_eq!(value["truncated"], json!(true), "5 筆只回 3 筆 → 有截斷");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_candidates_includes_installed_but_not_running() {
+        // 沒有任何 last_scan 資料（App 沒在跑）也要搜得到。
+        let (mut daemon, dir) = daemon(
+            "cands",
+            "com.example.app 10234 0 /data 3003\njp.naver.line.android 10236 0 /data 3003\n",
+            |_| {},
+        );
+        let all = daemon
+            .handle(&request("list_candidates", json!({})))
+            .expect("全部");
+        assert_eq!(all["total"], json!(2), "{}", all);
+        let jp = daemon
+            .handle(&request("list_candidates", json!({"query":"jp"})))
+            .expect("搜尋");
+        assert_eq!(jp["total"], json!(1));
+        assert_eq!(jp["entries"][0]["package"], json!("jp.naver.line.android"));
+        assert_eq!(jp["entries"][0]["is_whitelisted"], json!(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

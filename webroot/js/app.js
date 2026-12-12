@@ -52,9 +52,7 @@
       else if (issue.code === 'safe_mode') add(t('banner.safe_mode', { reason: issue.message }), true);
     }
     if (daemon.mode === 'monitor_only') add(t('banner.monitor'), false);
-    // 把橫幅高度寫進 CSS 變數，讓 .page 的 padding-top 跟著變（避免遮住標題）。
-    const height = box.children.length ? box.getBoundingClientRect().height + 12 : 0;
-    document.body.style.setProperty('--banner-h', height + 'px');
+    // 橫幅現在在 .viewport 的正常流裡（flex 欄），不需要再換算 padding。
   }
 
   function renderStatus(status) {

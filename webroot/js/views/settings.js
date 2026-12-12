@@ -78,7 +78,7 @@
 
   async function changeMode(mode) {
     if (mode === 'active') {
-      if (!window.confirm(t('mode.confirm_active'))) return;
+      if (!(await IT.core.confirm(t('mode.confirm_active')))) return;
     }
     try {
       const data = await call(['set-mode', mode]);
@@ -177,7 +177,7 @@
   }
 
   async function unfreezeAll() {
-    if (!window.confirm(t('settings.emergency_unfreeze') + '?')) return;
+    if (!(await IT.core.confirm(t('settings.emergency_unfreeze') + '?'))) return;
     try {
       await call(['unfreeze-all'], { timeoutMs: 20000 });
       IT.core.toast(t('common.success'));

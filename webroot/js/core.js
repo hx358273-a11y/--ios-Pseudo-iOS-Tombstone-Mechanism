@@ -245,5 +245,36 @@
 
   function isMock() { return !ksuAvailable(); }
 
-  IT.core = { execCmd, call, execRaw, toast, fmtBytesKB, fmtDuration, el, isMock, ksuAvailable, t };
+  /* WebView 的 window.confirm 常常沒有實作（靜默回 false），因此用頁內對話框。 */
+  let confirmResolver = null;
+  function askConfirm(message, okLabel, cancelLabel) {
+    const box = document.getElementById('confirm');
+    const text = document.getElementById('confirm-text');
+    const ok = document.getElementById('confirm-ok');
+    const cancel = document.getElementById('confirm-cancel');
+    if (!box || !text || !ok || !cancel) return Promise.resolve(window.confirm(message));
+    text.textContent = message;
+    ok.textContent = okLabel || t('common.confirm');
+    cancel.textContent = cancelLabel || t('common.cancel');
+    box.hidden = false;
+    const settle = (value) => {
+      box.hidden = true;
+      ok.removeEventListener('click', onOk);
+      cancel.removeEventListener('click', onCancel);
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      if (resolve) resolve(value);
+    };
+    const onOk = () => settle(true);
+    const onCancel = () => settle(false);
+    ok.addEventListener('click', onOk);
+    cancel.addEventListener('click', onCancel);
+    box.addEventListener('click', (ev) => { if (ev.target === box) settle(false); }, { once: true });
+    return new Promise((resolve) => { confirmResolver = resolve; });
+  }
+
+  IT.core = {
+    execCmd, call, execRaw, toast, confirm: askConfirm,
+    fmtBytesKB, fmtDuration, el, isMock, ksuAvailable, t
+  };
 })();
