@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070b12">
+<title>iTombstone Pro</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="booting">
+
+<!-- 背景光斑（只做 transform 動畫） -->
+<div class="orb orb-a" aria-hidden="true"></div>
+<div class="orb orb-b" aria-hidden="true"></div>
+
+<!-- 迷你狀態列：每頁固定 -->
+<header id="statusbar" class="statusbar">
+  <span id="sb-mode" class="pill pill-mode">—</span>
+  <span id="sb-engine" class="sb-text">—</span>
+  <span id="sb-frozen" class="sb-text">—</span>
+  <button id="sb-refresh" class="icon-btn" title="重新整理" aria-label="重新整理">⟳</button>
+</header>
+
+<!-- 警示橫幅 -->
+<div id="banners" class="banners" aria-live="polite"></div>
+
+<main class="viewport" id="viewport">
+  <div class="track" id="track">
+
+    <!-- 分頁 1：進程 -->
+    <section class="page" id="page-process" data-page="process">
+      <div class="page-head">
+        <h1 data-i18n="nav.process">進程</h1>
+        <div class="segmented" role="tablist" aria-label="檢視">
+          <button class="seg active" data-view="grouped" role="tab" aria-selected="true" data-i18n="process.view_grouped">依 App</button>
+          <button class="seg" data-view="flat" role="tab" aria-selected="false" data-i18n="process.view_flat">進程</button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input id="process-search" class="search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="process.search" placeholder="搜尋名稱或包名">
+      </div>
+      <div class="chips" id="process-filters" role="tablist" aria-label="篩選">
+        <button class="chip active" data-filter="all" data-i18n="process.filter_all">全部</button>
+        <button class="chip" data-filter="frozen" data-i18n="process.filter_frozen">已凍結</button>
+        <button class="chip" data-filter="grace" data-i18n="process.filter_grace">倒數中</button>
+        <button class="chip" data-filter="bg" data-i18n="process.filter_bg">背景</button>
+        <button class="chip" data-filter="fg" data-i18n="process.filter_fg">前台</button>
+      </div>
+
+      <div id="process-list" class="list" aria-live="polite"></div>
+      <p id="process-empty" class="empty" hidden data-i18n="process.empty">目前沒有符合條件的 App。</p>
+    </section>
+
+    <!-- 分頁 2：白名單 -->
+    <section class="page" id="page-whitelist" data-page="whitelist" hidden>
+      <div class="page-head">
+        <h1 data-i18n="nav.whitelist">白名單</h1>
+        <span id="wl-total" class="sb-text"></span>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="whitelist.add_title">新增白名單</h2>
+        <div class="toolbar">
+          <input id="wl-search" class="search" type="search" autocomplete="off" data-i18n-placeholder="whitelist.search_installed" placeholder="搜尋已安裝應用">
+          <button id="wl-manual-toggle" class="btn ghost" data-i18n="whitelist.manual_input">手動輸入</button>
+        </div>
+        <div id="wl-manual" class="manual" hidden>
+          <input id="wl-manual-input" class="search" type="text" autocomplete="off" spellcheck="false" placeholder="com.example.app">
+          <button id="wl-manual-add" class="btn" data-i18n="whitelist.add">加入</button>
+        </div>
+        <div id="wl-candidates" class="list compact"></div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="whitelist.custom_section">自訂白名單</h2>
+        <div id="wl-custom" class="list compact"></div>
+      </div>
+      <div class="card">
+        <h2 data-i18n="whitelist.root_section">Root 管理器繼承</h2>
+        <div id="wl-root" class="list compact"></div>
+      </div>
+      <div class="card">
+        <h2 data-i18n="whitelist.uninstalled_section">已加入但未安裝</h2>
+        <div id="wl-uninstalled" class="list compact"></div>
+      </div>
+    </section>
+
+    <!-- 分頁 3：設定 -->
+    <section class="page" id="page-settings" data-page="settings" hidden>
+      <div class="page-head">
+        <h1 data-i18n="nav.settings">設定</h1>
+      </div>
+
+      <div class="card about" id="about-card">
+        <h2 data-i18n="settings.about">關於</h2>
+        <div class="about-grid">
+          <span data-i18n="settings.author">作者</span><strong id="about-author">—</strong>
+          <span data-i18n="settings.version">版本</span><strong id="about-version">—</strong>
+        </div>
+        <p id="about-desc" class="muted"></p>
+        <div class="row">
+          <a id="about-link" class="btn ghost" target="_blank" rel="noopener noreferrer" hidden data-i18n="settings.project">專案連結</a>
+          <button id="update-check" class="btn ghost" data-i18n="settings.check_update">檢查更新</button>
+        </div>
+        <p id="update-result" class="muted" hidden></p>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.language">語言</h2>
+        <div class="segmented" id="lang-select" role="tablist">
+          <button class="seg" data-lang="zh-TW">繁中</button>
+          <button class="seg" data-lang="zh-CN">簡中</button>
+          <button class="seg" data-lang="en">English</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.mode">運作模式</h2>
+        <div class="segmented" id="mode-select" role="tablist">
+          <button class="seg" data-mode="active" data-i18n="mode.active">積極</button>
+          <button class="seg" data-mode="monitor_only" data-i18n="mode.monitor">僅監控</button>
+          <button class="seg" data-mode="paused" data-i18n="mode.paused">暫停</button>
+        </div>
+        <p id="mode-hint" class="muted"></p>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.grace_seconds">退後台寬限時間</h2>
+        <div class="row">
+          <input id="grace-range" type="range" min="3" max="60" step="1" value="10">
+          <output id="grace-value">10s</output>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.smart_exemption">智能豁免</h2>
+        <label class="switch"><input type="checkbox" id="se-enabled"><span data-i18n="settings.smart_exemption">智能豁免</span></label>
+        <label class="switch"><input type="checkbox" id="se-audio"><span data-i18n="settings.exempt_audio">音訊播放中不凍結</span></label>
+        <label class="switch"><input type="checkbox" id="se-wake"><span data-i18n="settings.exempt_wakelock">持有喚醒鎖不凍結</span></label>
+        <label class="switch"><input type="checkbox" id="se-overlay"><span data-i18n="settings.exempt_overlay">懸浮窗／畫中畫不凍結</span></label>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.appearance">外觀</h2>
+        <label class="switch"><input type="checkbox" id="glass-toggle"><span data-i18n="settings.liquid_glass">液態玻璃特效</span></label>
+      </div>
+
+      <div class="card collapsible" id="shield-card">
+        <button class="card-toggle" id="shield-toggle" aria-expanded="false">
+          <h2 data-i18n="settings.shield">系統鐵律保護名單</h2><span>▾</span>
+        </button>
+        <div id="shield-body" hidden>
+          <p class="muted" data-i18n="shield.readonly">唯讀；這些套件永遠不會被凍結。</p>
+          <div id="shield-list" class="list compact"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.diagnostics">診斷與安全</h2>
+        <div class="row wrap">
+          <button id="diag-probe" class="btn ghost" data-i18n="settings.copy_probe">複製 probe</button>
+          <button id="diag-events" class="btn ghost" data-i18n="settings.events">事件日誌</button>
+          <button id="diag-unfreeze" class="btn danger" data-i18n="settings.emergency_unfreeze">一鍵全數解凍</button>
+        </div>
+        <pre id="diag-output" class="diag" hidden></pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<!-- 底部膠囊導覽 -->
+<nav id="nav" aria-label="主要導覽">
+  <div id="pill" aria-hidden="true"></div>
+  <button class="tab active" data-page="process" aria-selected="true">
+    <span class="tab-icon">▤</span><span class="tab-label" data-i18n="nav.process">進程</span>
+  </button>
+  <button class="tab" data-page="whitelist" aria-selected="false">
+    <span class="tab-icon">☰</span><span class="tab-label" data-i18n="nav.whitelist">白名單</span>
+  </button>
+  <button class="tab" data-page="settings" aria-selected="false">
+    <span class="tab-icon">⚙</span><span class="tab-label" data-i18n="nav.settings">設定</span>
+  </button>
+</nav>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="js/i18n.js"></script>
+<script src="js/core.js"></script>
+<script src="js/update.js"></script>
+<script src="js/views/process.js"></script>
+<script src="js/views/whitelist.js"></script>
+<script src="js/views/settings.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

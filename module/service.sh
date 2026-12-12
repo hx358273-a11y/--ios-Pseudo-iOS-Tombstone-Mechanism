@@ -1,41 +1,41 @@
 #!/system/bin/sh
-MODDIR=${0%/*}
-PATH=/system/bin:/system/xbin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH
-export PATH
+# service.sh — 等開機完成後啟動 daemon（延遲 20s，避開開機尖峰）。
+# 單例由 daemon 自己的 flock 保證；這裡只負責「拉起」。
 
+MODDIR=${0%/*}
+export PATH=/system/bin:/system/xbin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH
+
+# 已被停用（模組 disable 檔）→ 不啟動
+[ -f "$MODDIR/disable" ] && exit 0
+[ -f "$MODDIR/remove" ] && exit 0
+
+# 等 boot_completed（最多 300s）
 n=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$n" -lt 60 ]; do
   sleep 5
-  n=$((n+1))
+  n=$((n + 1))
 done
 [ "$(getprop sys.boot_completed)" = "1" ] || exit 0
-[ -f "$MODDIR/disable" ] && exit 0
 
-mkdir -p /data/adb/rootguard
-chmod 0700 /data/adb/rootguard
-if [ ! -f /data/adb/rootguard/config.json ]; then
-  printf '%s\n' '{"enabled":1,"mode":"monitor","scan_interval":3,"grace_ms":1500,"extra_exempt":[]}' \
-    > /data/adb/rootguard/config.json
-  chmod 0600 /data/adb/rootguard/config.json
+# 開機後延遲 20 秒（等系統服務與 cgroup 佈局穩定）
+sleep 20
+
+mkdir -p "$MODDIR/run" "$MODDIR/state" "$MODDIR/logs" 2>/dev/null
+chmod 0700 "$MODDIR/run" "$MODDIR/state" "$MODDIR/logs" 2>/dev/null
+
+# 日誌過大先清空（避免佔用 /data）
+LOG="$MODDIR/logs/itombstoned.log"
+if [ -f "$LOG" ]; then
+  SIZE=$(wc -c < "$LOG" 2>/dev/null)
+  case "$SIZE" in
+    ''|*[!0-9]*) SIZE=0 ;;
+  esac
+  [ "$SIZE" -gt 262144 ] && : > "$LOG"
 fi
 
-if [ ! -f /data/adb/rootguard/known_managers.txt ]; then
-  cat > /data/adb/rootguard/known_managers.txt <<'EOT'
-# Extra root-manager packages to exempt: "<type> <package>"
-# type = ksu | apatch | magisk. An entry only takes effect when that manager
-# type is installed (ksu: /data/adb/ksu, apatch: /data/adb/ap, magisk: /data/adb/magisk*).
-# Built-in: KernelSU, SukiSU, APatch, FolkPatch, Magisk. Add forks below, e.g.
-# ksu com.example.manager
-EOT
-  chmod 0600 /data/adb/rootguard/known_managers.txt
-fi
+BIN="$MODDIR/bin/itombstoned"
+[ -x "$BIN" ] || exit 0
 
-LOG=/data/adb/rootguard/daemon.log
-if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then
-  : > "$LOG"
-fi
-
-# rootguardd takes a lock itself, so a second start exits immediately.
-if [ -x "$MODDIR/bin/rootguardd" ]; then
-  nohup "$MODDIR/bin/rootguardd" --daemon >> "$LOG" 2>&1 &
-fi
+# setsid + nohup：脫離 init 的子殼；daemon 會自己再 fork guardian
+setsid nohup "$BIN" --daemon >> "$LOG" 2>&1 &
+exit 0

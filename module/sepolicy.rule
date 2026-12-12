@@ -1,3 +1,0 @@
-# No extra SELinux rules are needed by this monitor-only build.
-# If /proc or /data access is denied on your ROM, check `dmesg | grep avc`
-# and add the minimal allow rule here.

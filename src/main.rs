@@ -1,551 +1,740 @@
-mod action;
+//! 進入點與組裝：argv 分派、daemon 啟動流程、主迴圈、signal。
+//!
+//! 契約對照：§9.1（引擎選擇）、§10.6（CLI 行為）、五（自癒）、D7（啟動順序）、§15。
+//!
+//! 啟動順序（D7，刻意固定）：
+//! ```text
+//! 鎖 → 讀設定/白名單/保護清單 → 讀 boot_id／狀態 → 建套件索引 → 載入 root 清單
+//!   → probe（含引擎自檢）→ 建引擎 → 啟動自檢解凍殘留 → spawn guardian
+//!   → 綁 socket + IPC 執行緒 → 主迴圈
+//! ```
+//!
+//! 主迴圈是**單執行緒**（D41）：每 20ms 醒一次，分別檢查「喚醒輪詢」與「主 tick」
+//! 是否到期。同一時間只有一個持有者能碰 binder fd 與 `Daemon`，不需要跨執行緒鎖競爭。
+
+#![allow(dead_code)]
+
+mod cli;
 mod config;
+mod daemon;
+mod error;
+mod filter;
+mod freezer;
+mod guardian;
+mod handler;
 mod ipc;
-mod scanner;
+mod log;
+mod model;
+mod pkg;
+mod probe;
+mod rootmgr;
+mod scan;
+mod state;
+mod stats;
 mod util;
-mod whitelist;
+mod watch;
+mod watchdog;
 
-use config::Config;
-use scanner::{Counts, Key};
-use serde_json::{json, Value};
-use std::{
-    collections::HashSet,
-    ffi::CString,
-    fs,
-    io::Write,
-    os::unix::io::AsRawFd,
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
-};
-use util::{log_event, ROOT};
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-const VERSION: &str = "2.1.6";
+use crate::config::{ProtectedCore, Settings, Whitelist};
+use crate::daemon::{Daemon, DaemonInit, DaemonPaths, DisablePaths};
+use crate::error::{err_envelope, ok_envelope, AppError, ErrorCode};
+use crate::filter::{L5Snapshot, SysFacts};
+use crate::freezer::binder::Binder;
+use crate::freezer::cgroup_v2::CgroupV2;
+use crate::freezer::{FreezeOpts, NoopEngine, OwnedCgroupV2BinderEngine};
+use crate::handler::DaemonHandler;
+use crate::ipc::IpcConfig;
+use crate::model::{RootKind, WakeReason};
+use crate::rootmgr::RootState;
+use crate::scan::{RealProcFs, ScanConfig};
+use crate::state::{BootGuard, SafeModeMarker, SafeModeReason, StateStore};
+use crate::util::shell::RealShell;
+use crate::util::{fs, Clock, FixedClock};
 
-/// Files whose change triggers a config / whitelist reload.
-const WATCH_NAMES: [&str; 8] = [
-    "packages.list",
-    "config.json",
-    "custom_whitelist.txt",
-    "known_managers.txt",
-    "magisk.db",
-    "magisk.db-wal",
-    ".allowlist",
-    "package_config",
-];
-
+/// `SIGTERM`／`SIGINT` → 主迴圈優雅結束。
 static STOP: AtomicBool = AtomicBool::new(false);
+/// `SIGHUP` → 重新載入設定。
+static RELOAD: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_signal(_sig: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+extern "C" fn on_signal(signal: libc::c_int) {
+    if signal == libc::SIGHUP {
+        RELOAD.store(true, Ordering::SeqCst);
+    } else {
+        STOP.store(true, Ordering::SeqCst);
+    }
 }
 
-fn out_ok(data: Value) {
-    println!("{}", json!({"ok": true, "data": data}));
+/// 執行模式。
+#[derive(Debug, PartialEq, Eq)]
+enum RunMode {
+    Daemon,
+    Guardian(i32),
+    Cli(Vec<String>),
 }
 
-fn out_err(msg: &str) {
-    println!("{}", json!({"ok": false, "error": msg}));
-}
-
-fn pid_path() -> String {
-    format!("{ROOT}/rootguardd.pid")
-}
-
-fn log_path() -> String {
-    format!("{ROOT}/events.jsonl")
-}
-
-fn custom_path() -> String {
-    format!("{ROOT}/custom_whitelist.txt")
-}
-
-// ---------------------------------------------------------------- daemon ---
-
-/// Single-instance lock: the daemon holds an exclusive flock on the pid file.
-fn lock_pidfile() -> Option<fs::File> {
-    let f = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(pid_path())
-        .ok()?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return None;
-    }
-    let _ = f.set_len(0);
-    let _ = (&f).write_all(std::process::id().to_string().as_bytes());
-    Some(f)
-}
-
-/// Returns the daemon pid if another process currently holds the lock.
-fn daemon_running() -> Option<u32> {
-    let f = fs::File::open(pid_path()).ok()?;
-    let held_by_other =
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0;
-    if !held_by_other {
-        return None;
-    }
-    fs::read_to_string(pid_path()).ok()?.trim().parse::<u32>().ok()
-}
-
-/// inotify on PARENT directories (Android replaces files via rename, which
-/// invalidates watches placed on the files themselves). Missing directories
-/// are skipped. Returns -1 if inotify is unavailable.
-fn setup_inotify() -> i32 {
-    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-    if fd < 0 {
-        return -1;
-    }
-    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
-    for dir in ["/data/system", ROOT, "/data/adb", "/data/adb/ksu", "/data/adb/ap"] {
-        let Ok(c) = CString::new(dir) else { continue };
-        let wd = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) };
-        if wd < 0 {
-            log_event("inotify_skip", json!({"dir": dir}));
+/// argv 分派（`--daemon`／`--guardian <fd>`／其餘視為 CLI）。
+fn classify_args(args: &[String]) -> RunMode {
+    match args.first().map(String::as_str) {
+        Some("--daemon") | Some("daemon") => RunMode::Daemon,
+        Some("--guardian") => {
+            let fd = args.get(1).and_then(|v| v.parse::<i32>().ok()).unwrap_or(3);
+            RunMode::Guardian(fd)
         }
-    }
-    fd
-}
-
-/// Drain pending inotify events; true if a watched file name appeared.
-fn drain_events(fd: i32) -> bool {
-    let mut changed = false;
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let n = n as usize;
-        let mut off = 0usize;
-        // struct inotify_event { i32 wd; u32 mask; u32 cookie; u32 len; char name[]; }
-        while off + 16 <= n {
-            let len = u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]])
-                as usize;
-            let end = (off + 16 + len).min(n);
-            let raw = &buf[off + 16..end];
-            let name = raw.split(|b| *b == 0).next().unwrap_or(&[]);
-            if let Ok(s) = std::str::from_utf8(name) {
-                if WATCH_NAMES.contains(&s) {
-                    changed = true;
-                }
-            }
-            off += 16 + len;
-        }
-    }
-    changed
-}
-
-fn daemon() -> i32 {
-    if util::ensure_dir().is_err() {
-        eprintln!("cannot create {ROOT}");
-        return 1;
-    }
-    let _lock = match lock_pidfile() {
-        Some(f) => f,
-        None => {
-            eprintln!("rootguardd is already running");
-            return 0;
-        }
-    };
-    unsafe {
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-    }
-    let _ = fs::write("/proc/self/oom_score_adj", "-1000");
-
-    let mut ifd = setup_inotify();
-    let mut cfg = Config::load();
-    let mut wl = whitelist::load(&cfg);
-    let mut last_sig = format!("{}|{}|{:?}", wl.complete, wl.allowed.len(), wl.errors);
-    log_event(
-        "daemon_start",
-        json!({
-            "version": VERSION,
-            "mode": cfg.mode.clone(),
-            "scan_interval": cfg.scan_interval,
-            "inotify": ifd >= 0,
-            "whitelist": wl.summary(),
-        }),
-    );
-
-    let mut seen: HashSet<Key> = HashSet::new();
-    // Process instances already handed to the enforcement module (whatever the
-    // outcome), so a failing uninstall never turns into a kill loop.
-    let mut handled: HashSet<Key> = HashSet::new();
-    let mut breaker = action::Breaker::new();
-    let started = Instant::now();
-    let mut last_counts: Option<Counts> = None;
-    let mut reload = false;
-    let mut ticks: u32 = 0;
-    let mut next_scan = Instant::now();
-
-    while !STOP.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        let wait_ms = if next_scan > now {
-            (next_scan - now).as_millis().min(60_000) as i32
-        } else {
-            0
-        };
-        // poll() sleeps in the kernel (no busy loop) and is interrupted by
-        // SIGTERM (EINTR) so shutdown is immediate. fd = -1 is ignored.
-        let mut pfd = libc::pollfd { fd: ifd, events: libc::POLLIN, revents: 0 };
-        let r = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-        if STOP.load(Ordering::SeqCst) {
-            break;
-        }
-        if r > 0 && ifd >= 0 {
-            if pfd.revents & libc::POLLIN != 0 {
-                if drain_events(ifd) {
-                    reload = true;
-                }
-            } else if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                unsafe { libc::close(ifd) };
-                ifd = -1; // fall back to timer-only operation
-            }
-        }
-
-        if reload {
-            reload = false;
-            cfg = Config::load();
-            wl = whitelist::load(&cfg);
-            let sig = format!("{}|{}|{:?}", wl.complete, wl.allowed.len(), wl.errors);
-            if sig != last_sig {
-                last_sig = sig;
-                log_event("whitelist_reload", wl.summary());
-            }
-        }
-
-        if Instant::now() >= next_scan {
-            next_scan = Instant::now() + Duration::from_secs(cfg.scan_interval);
-            ticks = ticks.wrapping_add(1);
-            if ticks % 60 == 0 {
-                reload = true; // low-frequency backup in case inotify missed an event
-            }
-            if cfg.enabled == 1 {
-                let res = scanner::scan(&wl);
-                for (k, f) in res.findings.iter() {
-                    // log each process instance once, not on every scan
-                    if seen.insert(*k) {
-                        log_event(f.kind, serde_json::to_value(f).unwrap_or(Value::Null));
-                    }
-                }
-                // Enforcement (mode = "uninstall" only). A confirmed finding
-                // is handled at most once per process instance; action::enforce
-                // repeats the whitelist/exemption checks itself and fails open.
-                // Never during the first 60 s of the daemon.
-                if cfg.mode == "uninstall"
-                    && cfg.enabled == 1
-                    && wl.complete
-                    && started.elapsed() >= Duration::from_secs(60)
-                {
-                    let todo: Vec<(Key, scanner::Finding)> = res
-                        .findings
-                        .iter()
-                        .filter(|kf| kf.1.kind == "unauthorized_root" && !handled.contains(&kf.0))
-                        .cloned()
-                        .collect();
-                    for (k, f) in todo {
-                        if STOP.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        handled.insert(k);
-                        match action::enforce(&f, k, &cfg, &STOP, &mut breaker) {
-                            action::Outcome::Done => reload = true,
-                            action::Outcome::Released => {
-                                reload = true;
-                                log_event(
-                                    "enforce_released",
-                                    json!({"uid": f.uid, "packages": f.packages}),
-                                );
-                            }
-                            action::Outcome::Skipped(reason) => {
-                                // a sibling process of an app that was just handled
-                                if reason != "process_gone" {
-                                    log_event(
-                                        "enforce_skipped",
-                                        json!({"uid": f.uid, "packages": f.packages, "reason": reason}),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                seen.retain(|k| res.alive.contains(k));
-                handled.retain(|k| res.alive.contains(k));
-                if last_counts.as_ref() != Some(&res.counts) {
-                    log_event(
-                        "scan_summary",
-                        json!({
-                            "counts": res.counts,
-                            "scanned": res.scanned,
-                            "elapsed_us": res.elapsed_us,
-                            "whitelist_complete": wl.complete,
-                        }),
-                    );
-                    last_counts = Some(res.counts.clone());
-                }
-            }
-        }
-    }
-    log_event("daemon_stop", json!({}));
-    0
-}
-
-// ------------------------------------------------------------------- CLI ---
-
-fn read_custom() -> Vec<String> {
-    fs::read_to_string(custom_path())
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| util::valid_package(l))
-        .collect()
-}
-
-fn custom_edit(pkg: &str, add: bool) -> Result<Vec<String>, String> {
-    if !util::valid_package(pkg) {
-        return Err("invalid package name".into());
-    }
-    let mut list = read_custom();
-    list.retain(|p| p != pkg);
-    if add {
-        list.push(pkg.to_string());
-    }
-    list.sort();
-    list.dedup();
-    util::ensure_dir().map_err(|e| e.to_string())?;
-    util::atomic_write(&custom_path(), &(list.join("\n") + "\n")).map_err(|e| e.to_string())?;
-    Ok(list)
-}
-
-fn managers_edit(kind: &str, pkg: &str, add: bool) -> Result<Vec<String>, String> {
-    if !util::valid_package(pkg) {
-        return Err("invalid package name".into());
-    }
-    if add && !whitelist::MANAGER_KINDS.contains(&kind) {
-        return Err("type must be ksu, apatch or magisk".into());
-    }
-    let mut errs = Vec::new();
-    let mut list = whitelist::read_known_managers(&mut errs);
-    list.retain(|(_, p)| p != pkg);
-    if add {
-        list.push((kind.to_string(), pkg.to_string()));
-    }
-    list.sort();
-    list.dedup();
-    let lines: Vec<String> = list.iter().map(|(k, p)| format!("{k} {p}")).collect();
-    let body = format!(
-        "# <type> <package>   type = ksu | apatch | magisk\n{}\n",
-        lines.join("\n")
-    );
-    util::ensure_dir().map_err(|e| e.to_string())?;
-    util::atomic_write(&format!("{ROOT}/known_managers.txt"), &body).map_err(|e| e.to_string())?;
-    Ok(lines)
-}
-
-fn config_set(key: &str, value: &str) -> Result<Config, String> {
-    fn range(v: &str, lo: u64, hi: u64) -> Result<u64, String> {
-        match v.parse::<u64>() {
-            Ok(n) if n >= lo && n <= hi => Ok(n),
-            _ => Err(format!("value must be a number between {lo} and {hi}")),
-        }
-    }
-    let mut c = Config::load();
-    match key {
-        "mode" => {
-            if value != "monitor" && value != "uninstall" {
-                return Err("mode must be monitor or uninstall".into());
-            }
-            c.mode = value.to_string();
-        }
-        "enabled" => c.enabled = range(value, 0, 1)? as u8,
-        "scan_interval" => c.scan_interval = range(value, 1, 60)?,
-        "grace_ms" => c.grace_ms = range(value, 500, 10000)?,
-        "lang" => {
-            c.lang = match value {
-                "en" => "en".into(),
-                "zh-TW" => "zh-TW".into(),
-                "zh-CN" => "zh-CN".into(),
-                "auto" => "auto".into(),
-                _ => return Err("lang must be en, zh-TW, zh-CN or auto".into()),
-            };
-        }
-        _ => return Err("unknown config key".into()),
-    }
-    c.save().map_err(|e| e.to_string())?;
-    Ok(c)
-}
-
-fn cli(args: &[String]) {
-    let cmd = args.first().map(String::as_str).unwrap_or("status");
-    match cmd {
-        "status" => {
-            let cfg = Config::load();
-            let pid = daemon_running();
-            out_ok(json!({
-                "version": VERSION,
-                "running": pid.is_some(),
-                "pid": pid,
-                "mode": cfg.mode.clone(),
-                "config": cfg,
-            }));
-        }
-        "scan" => {
-            let cfg = Config::load();
-            let wl = whitelist::load(&cfg);
-            let r = scanner::scan(&wl);
-            let findings: Vec<&scanner::Finding> = r.findings.iter().map(|(_, f)| f).collect();
-            out_ok(json!({
-                "scanned": r.scanned,
-                "counts": r.counts,
-                "elapsed_us": r.elapsed_us,
-                "whitelist": wl.summary(),
-                "findings": findings,
-                "unattributed_samples": r.unattributed_samples,
-            }));
-        }
-        "root-procs" | "procs" => {
-            let cfg = Config::load();
-            let wl = whitelist::load(&cfg);
-            let processes = scanner::root_processes(&wl);
-            out_ok(json!({
-                "count": processes.len(),
-                "whitelist_complete": wl.complete,
-                "manager_packages": wl.manager_packages,
-                "managers": wl.managers,
-                "processes": processes,
-            }));
-        }
-        "whitelist" => {
-            let cfg = Config::load();
-            let wl = whitelist::load(&cfg);
-            let mut allowed: Vec<Value> = wl
-                .allowed
-                .iter()
-                .map(|(uid, src)| {
-                    json!({
-                        "uid": uid,
-                        "packages": wl.installed.get(uid).cloned().unwrap_or_default(),
-                        "sources": src,
-                    })
-                })
-                .collect();
-            allowed.sort_by_key(|v| v["uid"].as_u64().unwrap_or(0));
-            let mut exempt: Vec<Value> = wl
-                .exempt_uids
-                .iter()
-                .map(|u| {
-                    json!({
-                        "uid": u,
-                        "packages": wl.installed.get(u).cloned().unwrap_or_default(),
-                    })
-                })
-                .collect();
-            exempt.sort_by_key(|v| v["uid"].as_u64().unwrap_or(0));
-            out_ok(json!({
-                "summary": wl.summary(),
-                "allowed": allowed,
-                "exempt_uids": exempt,
-                "custom": read_custom(),
-            }));
-        }
-        "custom-list" => out_ok(json!(read_custom())),
-        "custom-add" | "custom-remove" => match args.get(1) {
-            Some(p) => match custom_edit(p, cmd == "custom-add") {
-                Ok(list) => out_ok(json!(list)),
-                Err(e) => out_err(&e),
-            },
-            None => out_err("package name required"),
-        },
-        "manager-list" => {
-            let mut errs = Vec::new();
-            let list: Vec<String> = whitelist::read_known_managers(&mut errs)
-                .iter()
-                .map(|(k, p)| format!("{k} {p}"))
-                .collect();
-            out_ok(json!({"entries": list, "errors": errs}));
-        }
-        "manager-add" => match (args.get(1), args.get(2)) {
-            (Some(k), Some(p)) => match managers_edit(k, p, true) {
-                Ok(l) => out_ok(json!(l)),
-                Err(e) => out_err(&e),
-            },
-            _ => out_err("usage: manager-add <ksu|apatch|magisk> <package>"),
-        },
-        "manager-remove" => match args.get(1) {
-            Some(p) => match managers_edit("", p, false) {
-                Ok(l) => out_ok(json!(l)),
-                Err(e) => out_err(&e),
-            },
-            None => out_err("usage: manager-remove <package>"),
-        },
-        "config-get" => out_ok(json!(Config::load())),
-        "config-set" => match (args.get(1), args.get(2)) {
-            (Some(k), Some(v)) => match config_set(k, v) {
-                Ok(c) => out_ok(json!(c)),
-                Err(e) => out_err(&e),
-            },
-            _ => out_err("usage: config-set <mode|enabled|scan_interval|grace_ms|lang> <value>"),
-        },
-        "log-tail" => {
-            let n = args
-                .get(1)
-                .and_then(|x| x.parse::<usize>().ok())
-                .unwrap_or(50)
-                .clamp(1, 500);
-            let s = fs::read_to_string(log_path()).unwrap_or_default();
-            let mut lines: Vec<&str> = s.lines().rev().take(n).collect();
-            lines.reverse();
-            out_ok(json!(lines));
-        }
-        "log-export" => match ipc::log_export() {
-            Ok(v) => out_ok(v),
-            Err(e) => out_err(&e),
-        },
-        "log-text" => {
-            let n = args
-                .get(1)
-                .and_then(|x| x.parse::<usize>().ok())
-                .unwrap_or(200)
-                .clamp(1, 2000);
-            match ipc::log_text(n) {
-                Ok(v) => out_ok(v),
-                Err(e) => out_err(&e),
-            }
-        }
-        "log-clear" => {
-            for p in [log_path(), format!("{ROOT}/killed.log")] {
-                let _ = fs::remove_file(format!("{p}.1"));
-                let _ = fs::remove_file(p);
-            }
-            out_ok(json!("cleared"));
-        }
-        "stop" => match daemon_running() {
-            Some(pid) => {
-                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                if rc == 0 {
-                    out_ok(json!("SIGTERM sent"));
-                } else {
-                    out_err("kill failed");
-                }
-            }
-            None => out_ok(json!("not running")),
-        },
-        _ => out_err(
-            "unknown command; try: status scan whitelist custom-list custom-add <pkg> \
-             custom-remove <pkg> manager-list manager-add <type> <pkg> manager-remove <pkg> \
-             config-get config-set <key> <value> root-procs log-tail [n] log-export log-text [n] \
-             log-clear stop",
-        ),
+        _ => RunMode::Cli(args.to_vec()),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--daemon") => std::process::exit(daemon()),
-        Some("--cli") => cli(&args[1..]),
-        Some("--version") => println!("rootguardd {VERSION}"),
-        _ => out_err("usage: rootguardd --daemon | --cli <subcommand> | --version"),
+    let code = match classify_args(&args) {
+        RunMode::Guardian(fd) => guardian::run(fd),
+        RunMode::Daemon => run_daemon(),
+        RunMode::Cli(rest) => run_cli(&rest),
+    };
+    std::process::exit(code);
+}
+
+// ------------------------------------------------------------------- CLI ---
+
+fn run_cli(args: &[String]) -> i32 {
+    let parsed = match cli::parse(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let now = util::now_ms();
+            println!("{}", cli::render(&err_envelope("", now, &err), false));
+            return err.exit_code();
+        }
+    };
+    let now = util::now_ms();
+    let response = match run_command(&parsed.command, parsed.flags.dry_run) {
+        Ok(data) => ok_envelope("cli", now, data),
+        Err(err) => err_envelope("cli", now, &err),
+    };
+    println!("{}", cli::render(&response, parsed.flags.pretty));
+    cli::exit_code(&response)
+}
+
+fn run_command(command: &cli::Command, dry_run: bool) -> Result<serde_json::Value, AppError> {
+    if command.is_offline() {
+        return run_offline(command);
+    }
+    let request = cli::to_request(command, "cli", dry_run)
+        .ok_or_else(|| AppError::new(ErrorCode::EInternal, "離線指令不應走到 IPC"))?;
+    ipc_call(&request)
+}
+
+/// 離線指令（不需要 daemon）。
+fn run_offline(command: &cli::Command) -> Result<serde_json::Value, AppError> {
+    let paths = DaemonPaths::android();
+    match command {
+        cli::Command::Version => Ok(cli::offline_version()),
+        cli::Command::Probe { .. } => {
+            let shell = RealShell::new(&paths.run_dir);
+            let root = load_root_state(&shell);
+            Ok(cli::offline_probe(
+                &shell,
+                &root,
+                matches!(command, cli::Command::Probe { deep: true }),
+            ))
+        }
+        cli::Command::UnfreezeAll { force: true } => {
+            let boot_id = fs::read_boot_id().unwrap_or_default();
+            let store = StateStore::new(&paths.frozen_state);
+            let outcome = store.load(&boot_id, util::now_ms(), std::process::id())?;
+            if outcome.is_corrupt() {
+                return Err(AppError::new(
+                    ErrorCode::EStateCorrupt,
+                    "frozen.state 無法解析，拒絕在不知道記錄的情況下任意解凍",
+                ));
+            }
+            Ok(cli::RealUnfreezer::android().run(&outcome.state, 0))
+        }
+        _ => Err(AppError::new(ErrorCode::EInternal, "此指令不支援離線執行")),
+    }
+}
+
+/// 走 IPC：連線 → 寫一幀 → 讀一幀。
+fn ipc_call(request: &ipc::Request) -> Result<serde_json::Value, AppError> {
+    let paths = DaemonPaths::android();
+    let mut stream = std::os::unix::net::UnixStream::connect(&paths.sock).map_err(|err| {
+        AppError::new(
+            ErrorCode::EDaemonDown,
+            format!("daemon 未運行（{}）：{err}", paths.sock.display()),
+        )
+        .with_detail("socket", serde_json::json!(paths.sock.to_string_lossy()))
+    })?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_millis(8_000)))
+        .ok();
+    let payload = serde_json::to_vec(request)
+        .map_err(|err| AppError::new(ErrorCode::EInternal, format!("請求序列化失敗：{err}")))?;
+    ipc::write_frame(&mut stream, &payload)?;
+    let frame = ipc::read_frame(&mut stream, ipc::MAX_FRAME_BYTES)?
+        .ok_or_else(|| AppError::new(ErrorCode::EIpcTimeout, "daemon 未回應"))?;
+    serde_json::from_slice(&frame)
+        .map_err(|err| AppError::new(ErrorCode::EJsonParse, format!("回應解析失敗：{err}")))
+}
+
+// ---------------------------------------------------------------- daemon ---
+
+fn run_daemon() -> i32 {
+    let paths = DaemonPaths::android();
+    for dir in [
+        &paths.config_dir,
+        &paths.state_dir,
+        &paths.run_dir,
+        &paths.logs_dir,
+    ] {
+        if let Err(err) = fs::ensure_dir(dir, 0o700) {
+            eprintln!("itombstoned: 建立 {} 失敗：{}", dir.display(), err.message);
+            return 1;
+        }
+    }
+
+    // 單例鎖（flock）：第二個 daemon 直接退出。
+    let _lock = match acquire_lock(&paths.lock) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("itombstoned: {}", err.message);
+            return err.exit_code();
+        }
+    };
+    let _ = std::fs::write(&paths.pid, std::process::id().to_string());
+
+    let boot_id = fs::read_boot_id().unwrap_or_default();
+    // 先用預設值初始化日誌；真正的設定（含 LKG）在下面載入。
+    let settings = Settings::default();
+    if let Err(err) = log::init(
+        &paths.logs_dir,
+        "itombstoned.log",
+        settings.log.max_bytes,
+        settings.log.max_files,
+        settings.log.level,
+    ) {
+        eprintln!("itombstoned: 日誌初始化失敗：{}", err.message);
+    }
+    log::info("daemon", &format!("啟動：pid={}", std::process::id()));
+    log::info("daemon", &format!("boot_id={boot_id}"));
+
+    // 安裝 signal handler（在建立執行緒之前）。
+    // SAFETY: handler 只設定 atomic 旗標（async-signal-safe）。
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    // daemon 自己不被 lmkd 殺（契約 §9.10.1）。
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+
+    let shell = RealShell::new(&paths.run_dir);
+    let boot_guard_path = paths.state_dir.join("boot_guard");
+    let mut boot_guard = BootGuard::load(&boot_guard_path);
+    let marker = SafeModeMarker::new(paths.state_dir.join("safe_mode"));
+
+    // 設定與白名單都保留 last-known-good（D4）。
+    let mut settings_lkg: Option<Settings> = None;
+    let mut whitelist_lkg: Option<Whitelist> = None;
+    let (loaded_settings, settings_ok) = load_settings_lkg(&paths, &mut settings_lkg);
+    let mut settings = loaded_settings;
+    let (whitelist, whitelist_ok) = load_whitelist_lkg(&paths, &mut whitelist_lkg);
+    let core = ProtectedCore::load(&paths.protected_core).unwrap_or_else(|err| {
+        log::warn(
+            "config",
+            &format!("protected_core.json 問題：{}（改用內建）", err.message),
+        );
+        ProtectedCore::builtin()
+    });
+
+    let pkg_source = pkg::AndroidPkgSource::new(&shell);
+    let built = pkg::build_index(&pkg_source, util::now_ms());
+    for issue in &built.issues {
+        log::warn("pkg", &format!("{:?}: {}", issue.code, issue.message));
+    }
+    let pkg_index = built.index;
+
+    let root_state = load_root_state(&shell);
+    if !root_state.is_available() {
+        log::warn(
+            "root",
+            &format!("root 清單不可用：{:?}", root_state.unavailable),
+        );
+    }
+
+    let facts = probe::collect(&shell, &root_state);
+    let report = probe::build_report(&facts, &probe::SelfTest::not_performed(), util::now_ms());
+    log::info(
+        "probe",
+        &format!(
+            "引擎建議={} 強制監控={}",
+            report.verdict.engine_recommended.as_str(),
+            report.verdict.monitor_only_forced
+        ),
+    );
+
+    let binder = Binder::open_default().ok().map(Arc::new);
+    let cgroup = Arc::new(CgroupV2::android());
+    let opts = FreezeOpts {
+        binder_timeout_ms: settings.freezer.binder_timeout_ms,
+        verify_timeout_ms: u64::from(settings.freezer.verify_timeout_ms),
+        unfreeze_order: settings.freezer.unfreeze_order,
+    };
+    let engine: Box<dyn daemon::FreezeOps> = match (&binder, report.verdict.engine_recommended) {
+        (Some(binder), kind) if kind.is_freezer() => Box::new(OwnedCgroupV2BinderEngine::new(
+            binder.clone(),
+            cgroup.clone(),
+            opts,
+        )),
+        _ => Box::new(NoopEngine),
+    };
+
+    let store = StateStore::new(&paths.frozen_state);
+    let now = util::now_ms();
+    let outcome = match store.load(&boot_id, now, std::process::id()) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            log::error("state", &format!("讀取 frozen.state 失敗：{}", err.message));
+            return 1;
+        }
+    };
+    if let Some(reason) = &outcome.corrupt {
+        log::error("state", &format!("frozen.state 損壞：{reason}"));
+    }
+    if outcome.stale_boot {
+        log::info("state", "上次開機的殘留已失效（boot_id 不符）");
+    }
+
+    let clock = Arc::new(FixedClock::new(now));
+    let mut daemon = Daemon::new(DaemonInit {
+        settings: settings.clone(),
+        whitelist,
+        core,
+        root: root_state,
+        pkg: pkg_index,
+        frozen: outcome.state,
+        store,
+        engine,
+        clock: Box::new(clock.clone()),
+        disable_paths: DisablePaths::android(),
+        l5: L5Snapshot::unavailable(),
+        sys: SysFacts::empty(),
+    });
+    let monitor_only_forced = report.verdict.monitor_only_forced;
+    daemon.set_paths(paths.clone());
+    daemon.started_ms = now;
+    daemon.probe = Some(report);
+
+    // 安全模式判定（契約 §8.4）：標記 → boot guard → 設定損壞 → 引擎不可用。
+    if let Some(reason) = marker.read() {
+        log::warn(
+            "daemon",
+            &format!("偵測到安全模式標記：{}", reason.as_str()),
+        );
+        daemon.enter_safe_mode(reason);
+    } else if boot_guard.tripped(daemon.settings.boot_guard.max_strikes) {
+        log::warn(
+            "daemon",
+            &format!(
+                "boot_guard 連續 {} 次未穩定，進入安全模式",
+                boot_guard.count()
+            ),
+        );
+        let _ = marker.write(SafeModeReason::BootGuard);
+        daemon.enter_safe_mode(SafeModeReason::BootGuard);
+    } else if !settings_ok || !whitelist_ok {
+        log::warn("daemon", "設定檔損壞且無上次良好版本，進入安全模式");
+        let _ = marker.write(SafeModeReason::ConfigInvalid);
+        daemon.enter_safe_mode(SafeModeReason::ConfigInvalid);
+    } else if monitor_only_forced {
+        log::warn("daemon", "引擎不可用，僅監控模式");
+        daemon.enter_safe_mode(SafeModeReason::EngineUnavailable);
+    }
+
+    // 啟動自檢解凍（D7：guardian 之前）。
+    if let Ok(actions) = daemon.unfreeze_all(WakeReason::StartupRescue) {
+        if !actions.is_empty() {
+            log::info("daemon", &format!("啟動自檢解凍 {} 個項目", actions.len()));
+        }
+    }
+
+    // Guardian（必須在任何執行緒之前）。
+    let mut guardian = match guardian::spawn() {
+        Ok(handle) => {
+            log::info("guardian", "已啟動");
+            Some(handle)
+        }
+        Err(err) => {
+            log::error("guardian", &format!("啟動失敗：{}", err.message));
+            None
+        }
+    };
+
+    // IPC 執行緒。
+    let shared = Arc::new(Mutex::new(daemon));
+    let listener = match ipc::bind(&paths.sock) {
+        Ok(listener) => listener,
+        Err(err) => {
+            log::error("ipc", &format!("綁定 socket 失敗：{}", err.message));
+            return 1;
+        }
+    };
+    // Priming：先掃描＋tick 一次，讓 `last_scan` 有內容。
+    // 否則 IPC 在第一個 tick 之前被查詢時，`list_apps` 會回空清單（Phase E 自查發現）。
+    {
+        let scan_cfg = ScanConfig {
+            cgroup_root: cgroup.root().to_path_buf(),
+            cpuset_top_app_procs: std::path::PathBuf::from("/sys/fs/cgroup/top-app/cgroup.procs"),
+            ..ScanConfig::default()
+        };
+        let index = match shared.lock() {
+            Ok(guard) => guard.pkg.clone(),
+            Err(_) => pkg::PkgIndex::empty(0),
+        };
+        let scan = scan::scan(&RealProcFs, &index, &scan_cfg, now);
+        if let Ok(mut guard) = shared.lock() {
+            let _ = guard.tick(now, &scan, &[]);
+        }
+    }
+
+    let ipc_cfg = IpcConfig {
+        allow_shell_uid: settings.ipc.allow_shell_uid,
+        ..IpcConfig::default()
+    };
+    let handler: Arc<Mutex<dyn ipc::Handler>> =
+        Arc::new(Mutex::new(DaemonHandler::new(shared.clone())));
+    let ipc_thread = std::thread::spawn(move || {
+        if let Err(err) = ipc::serve(listener, handler, ipc_cfg) {
+            log::error("ipc", &format!("serve 結束：{}", err.message));
+        }
+    });
+
+    let heartbeat = Arc::new(AtomicU64::new(util::mono_ms()));
+    let watchdog = watchdog::spawn(
+        heartbeat.clone(),
+        watchdog::WatchdogConfig {
+            timeout_ms: 10_000,
+            ..watchdog::WatchdogConfig::default()
+        },
+        marker.clone(),
+    );
+    let mut collector = filter::l5_collector::L5Collector::new(
+        &shell,
+        filter::l5_collector::CollectorConfig {
+            min_interval_ms: u64::from(settings.l5.min_interval_ms),
+            dumpsys_timeout_ms: u64::from(settings.l5.dumpsys_timeout_ms),
+            ..filter::l5_collector::CollectorConfig::default()
+        },
+    );
+    let exit = main_loop(
+        &shared,
+        &paths,
+        &binder,
+        &cgroup,
+        &shell,
+        &mut settings,
+        &mut collector,
+        &heartbeat,
+        &mut boot_guard,
+    );
+    // 正常關閉前先停看門狗，避免它把正在收尾的行程殺掉。
+    watchdog.stop();
+
+    // 優雅結束：先解凍（契約 五-5），再讓 guardian 看到空狀態。
+    if let Ok(mut guard) = shared.lock() {
+        let _ = guard.unfreeze_all(WakeReason::Shutdown);
+    }
+    if let Some(handle) = guardian.as_mut() {
+        handle.close();
+    }
+    let _ = std::fs::remove_file(&paths.sock);
+    drop(ipc_thread);
+    exit
+}
+
+/// 主迴圈：每 20ms 醒一次，分別處理喚醒輪詢與主 tick。
+///
+/// 參數多達 9 個是刻意的：這些都是「組裝根」需要的長生命週期狀態，
+/// 包成 struct 只是把同樣的欄位搬一次，沒有實際好處。
+#[allow(clippy::too_many_arguments)]
+fn main_loop(
+    shared: &Arc<Mutex<Daemon>>,
+    paths: &DaemonPaths,
+    binder: &Option<Arc<Binder>>,
+    cgroup: &Arc<CgroupV2>,
+    shell: &RealShell,
+    settings: &mut Settings,
+    collector: &mut filter::l5_collector::L5Collector<'_>,
+    heartbeat: &Arc<AtomicU64>,
+    boot_guard: &mut BootGuard,
+) -> i32 {
+    let started_mono = util::mono_ms();
+    let mut boot_guard_cleared = false;
+    let stable_ms = u64::from(settings.boot_guard.stable_seconds) * 1_000;
+    let scan_cfg = ScanConfig {
+        cgroup_root: cgroup.root().to_path_buf(),
+        cpuset_top_app_procs: std::path::PathBuf::from("/sys/fs/cgroup/top-app/cgroup.procs"),
+        ..ScanConfig::default()
+    };
+    let procfs = RealProcFs;
+    let mut next_tick = util::now_ms();
+    let mut next_poll = util::now_ms();
+    let mut next_pkg = util::now_ms() + 60_000;
+    let mut top_app: Vec<i32> = Vec::new();
+
+    while !STOP.load(Ordering::SeqCst) {
+        let now = util::now_ms();
+        // 每次迴圈更新心跳（看門狗看單調時鐘）。
+        heartbeat.store(util::mono_ms(), Ordering::SeqCst);
+        // 穩定運行達門檻 → 清除 boot_guard（契約 五-6）。
+        if !boot_guard_cleared && util::mono_ms().saturating_sub(started_mono) >= stable_ms {
+            if let Err(err) = boot_guard.clear() {
+                log::warn("daemon", &format!("boot_guard 清零失敗：{}", err.message));
+            } else {
+                log::info("daemon", "已穩定運行，boot_guard 清零");
+                boot_guard_cleared = true;
+            }
+        }
+        if RELOAD.swap(false, Ordering::SeqCst) {
+            *settings = load_settings(paths);
+            if let Ok(mut guard) = shared.lock() {
+                guard.settings = settings.clone();
+                guard.whitelist = load_whitelist(paths);
+                log::info("config", "設定與白名單已重新載入（SIGHUP）");
+            }
+        }
+
+        // L5 取樣（限速 2s；失敗會讓快照不可用 → L5 fail-closed）。
+        if collector.due(now) {
+            let index = current_index(shared);
+            let packages: std::collections::HashMap<String, u32> = index
+                .all_entries()
+                .iter()
+                .map(|entry| (entry.package.clone(), entry.uid))
+                .collect();
+            let result = collector.collect(now, &packages);
+            if let Ok(mut guard) = shared.lock() {
+                guard.l5 = result.snapshot;
+                for issue in result.issues {
+                    guard.push_issue(issue);
+                }
+            }
+        }
+
+        // 喚醒輪詢（凍結集合非空時才啟用）。
+        if now >= next_poll {
+            if let Some(binder) = binder {
+                if let Ok(mut guard) = shared.lock() {
+                    let interval = guard.watch.interval_ms(&watch::WatchConfig {
+                        frozen_poll_ms: settings.polling.frozen_poll_ms,
+                        idle_poll_ms: settings.polling.idle_poll_ms,
+                    });
+                    if !guard.watch.is_empty() {
+                        let sources = watch::WatchSources {
+                            procfs: &procfs,
+                            binder,
+                            top_app: &top_app,
+                        };
+                        let wakes = watch::tick(&mut guard.watch, &sources, now);
+                        if !wakes.is_empty() {
+                            let actions = guard.apply_wakes(&wakes, now);
+                            for action in &actions {
+                                log::info("watch", &format!("{action:?}"));
+                            }
+                        }
+                    }
+                    next_poll = now.saturating_add(u64::from(interval));
+                }
+            } else {
+                next_poll = now + 1_000;
+            }
+        }
+
+        // 主 tick。
+        if now >= next_tick {
+            if now >= next_pkg {
+                let source = pkg::AndroidPkgSource::new(shell);
+                let built = pkg::build_index(&source, now);
+                if let Ok(mut guard) = shared.lock() {
+                    guard.pkg = built.index;
+                }
+                next_pkg = now + 60_000;
+            }
+            let index = current_index(shared);
+            let scan = scan::scan(&procfs, &index, &scan_cfg, now);
+            top_app = scan.top_app_pids.clone();
+            if let Ok(mut guard) = shared.lock() {
+                let actions = guard.tick(now, &scan, &[]);
+                if !actions.is_empty() {
+                    log::debug("daemon", &format!("tick 動作 {} 項", actions.len()));
+                }
+            }
+            // 統計落盤（節流）。
+            if let Ok(mut guard) = shared.lock() {
+                let now2 = util::now_ms();
+                let interval = u64::from(settings.stats.flush_interval_ms);
+                if guard.stats.should_flush(now2, interval) {
+                    let stats_path = paths.stats.clone();
+                    let snapshot = guard.stats.clone();
+                    guard.stats.mark_flushed(now2);
+                    drop(guard);
+                    if let Err(err) = snapshot.save(&stats_path) {
+                        log::warn("stats", &format!("落盤失敗：{}", err.message));
+                    }
+                }
+            }
+            next_tick = now.saturating_add(u64::from(settings.polling.main_tick_ms));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    log::info("daemon", "收到停止訊號，開始關閉");
+    0
+}
+
+/// 取目前索引（掃描需要 `&PkgIndex`）。
+fn current_index(shared: &Arc<Mutex<Daemon>>) -> pkg::PkgIndex {
+    shared
+        .lock()
+        .map(|guard| guard.pkg.clone())
+        .unwrap_or_else(|_| pkg::PkgIndex::empty(0))
+}
+
+// --------------------------------------------------------------- helpers ---
+
+fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, AppError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|err| AppError::io(ErrorCode::EIo, "open_lock", path, &err))?;
+    // SAFETY: flock 只影響這個 fd。
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(AppError::new(
+            ErrorCode::EDaemonAlreadyRunning,
+            "單例鎖已被持有（daemon 已在執行）",
+        ));
+    }
+    Ok(file)
+}
+
+/// 讀設定並保留 last-known-good（D4）。
+fn load_settings_lkg(paths: &DaemonPaths, lkg: &mut Option<Settings>) -> (Settings, bool) {
+    match Settings::load(&paths.settings) {
+        Ok(settings) => {
+            *lkg = Some(settings.clone());
+            (settings, true)
+        }
+        Err(err) => {
+            log::warn("config", &format!("settings.json 問題：{}", err.message));
+            match lkg.clone() {
+                Some(previous) => (previous, false),
+                None => (Settings::default(), false),
+            }
+        }
+    }
+}
+
+/// 讀白名單並保留 last-known-good（D4）。
+fn load_whitelist_lkg(paths: &DaemonPaths, lkg: &mut Option<Whitelist>) -> (Whitelist, bool) {
+    match Whitelist::load(&paths.whitelist) {
+        Ok(whitelist) => {
+            *lkg = Some(whitelist.clone());
+            (whitelist, true)
+        }
+        Err(err) => {
+            log::warn("config", &format!("whitelist.json 問題：{}", err.message));
+            match lkg.clone() {
+                Some(previous) => (previous, false),
+                None => (Whitelist::default(), false),
+            }
+        }
+    }
+}
+
+fn load_settings(paths: &DaemonPaths) -> Settings {
+    match Settings::load(&paths.settings) {
+        Ok(settings) => settings,
+        Err(err) => {
+            log::warn(
+                "config",
+                &format!("settings.json 問題：{}（改用預設）", err.message),
+            );
+            Settings::default()
+        }
+    }
+}
+
+fn load_whitelist(paths: &DaemonPaths) -> Whitelist {
+    match Whitelist::load(&paths.whitelist) {
+        Ok(whitelist) => whitelist,
+        Err(err) => {
+            log::warn(
+                "config",
+                &format!("whitelist.json 問題：{}（改用空清單）", err.message),
+            );
+            Whitelist::default()
+        }
+    }
+}
+
+/// 載入 root 清單（安裝套件對照給管理器偵測用）。
+fn load_root_state(shell: &RealShell) -> RootState {
+    let kind = rootmgr::detect_kind();
+    if kind == RootKind::None {
+        return RootState::none();
+    }
+    let mut installed: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    if let Ok(text) = fs::read_string_capped(
+        std::path::Path::new(pkg::PACKAGES_LIST_PATH),
+        fs::MAX_MEDIUM,
+    ) {
+        for line in pkg::parse_packages_list(&text) {
+            installed.insert(line.package, line.uid);
+        }
+    }
+    rootmgr::load(kind, shell, &installed)
+}
+
+/// 目前模式（診斷用）。
+fn current_mode(shared: &Arc<Mutex<Daemon>>) -> crate::model::Mode {
+    shared
+        .lock()
+        .map(|guard| guard.mode)
+        .unwrap_or(crate::model::Mode::MonitorOnly)
+}
+
+/// 讓 `Clock` trait 在 `main` 有被使用（時鐘由 daemon 持有）。
+fn _clock_touch(clock: &dyn Clock) -> u64 {
+    clock.now_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn classifies_modes() {
+        assert_eq!(classify_args(&args(&["--daemon"])), RunMode::Daemon);
+        assert_eq!(classify_args(&args(&["daemon"])), RunMode::Daemon);
+        assert_eq!(
+            classify_args(&args(&["--guardian", "7"])),
+            RunMode::Guardian(7)
+        );
+        assert_eq!(classify_args(&args(&["--guardian"])), RunMode::Guardian(3));
+        assert_eq!(
+            classify_args(&args(&["status"])),
+            RunMode::Cli(args(&["status"]))
+        );
+        assert_eq!(classify_args(&args(&[])), RunMode::Cli(Vec::new()));
     }
 }

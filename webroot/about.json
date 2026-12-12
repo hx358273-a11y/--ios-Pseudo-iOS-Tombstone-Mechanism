@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "author_name": "zako~",
+  "contact": "",
+  "project_url": "https://github.com/hx358273-a11y/--ios-Pseudo-iOS-Tombstone-Mechanism",
+  "description": "偽-iOS 內核級墓碑：以 Binder freeze + cgroup v2 freezer 凍結退到後台的第三方 App，並保證任何時刻都能完整解凍。",
+  "credits": [
+    "AOSP CachedAppOptimizer（凍結順序與 Quiescing 的參考實作）",
+    "KernelSU / APatch / Magisk（root 授權清單格式）"
+  ]
+}

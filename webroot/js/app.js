@@ -1,0 +1,190 @@
+/* 組裝：導覽、輪詢、狀態列、橫幅、事件綁定。
+   輪詢只在頁面可見時進行（visibilitychange 暫停），清單用 textContent 差異更新。 */
+(function () {
+  const IT = (window.IT = window.IT || {});
+  const { call, t } = IT.core;
+
+  const pages = ['process', 'whitelist', 'settings'];
+  let current = 0;
+  let timer = null;
+  let lastStatus = null;
+  let busy = false;
+
+  /* ------------------------------------------------------------ 導覽 --- */
+  function goPage(index, silent) {
+    current = Math.max(0, Math.min(pages.length - 1, index));
+    const track = document.getElementById('track');
+    track.style.transform = 'translate3d(' + (-100 / 3 * current) + '%,0,0)';
+    for (const page of document.querySelectorAll('.page')) {
+      page.hidden = page.dataset.page !== pages[current];
+    }
+    const pill = document.getElementById('pill');
+    pill.style.left = 'calc(' + (100 / 3 * current) + '% + 4px)';
+    for (const tab of document.querySelectorAll('#nav .tab')) {
+      const on = tab.dataset.page === pages[current];
+      tab.classList.toggle('active', on);
+      tab.setAttribute('aria-selected', String(on));
+    }
+    if (!silent) refresh(true);
+  }
+
+  /* ---------------------------------------------------------- 狀態列 --- */
+  function renderBanners(status) {
+    const box = document.getElementById('banners');
+    if (!box) return;
+    box.textContent = '';
+    const issues = (status && status.issues) || [];
+    const daemon = (status && status.daemon) || {};
+    const add = (text, isError) => {
+      const banner = document.createElement('div');
+      banner.className = 'banner' + (isError ? ' error' : '');
+      banner.textContent = text;
+      box.appendChild(banner);
+    };
+    if (daemon.safe_mode) add(t('banner.safe_mode', { reason: daemon.safe_mode_reason || '—' }), true);
+    for (const issue of issues) {
+      if (issue.code === 'root_list_unavailable') add(t('banner.root_list_unavailable'), true);
+      else if (issue.code === 'oem_freezer_conflict') add(t('banner.oem_conflict'), false);
+      else if (issue.code === 'safe_mode') add(t('banner.safe_mode', { reason: issue.message }), true);
+    }
+    if (daemon.mode === 'monitor_only') add(t('banner.monitor'), false);
+  }
+
+  function renderStatus(status) {
+    lastStatus = status;
+    IT.state.status = status;
+    IT.state.mode = status.daemon.mode;
+    const modeText = t('mode.' + (status.daemon.mode === 'monitor_only' ? 'monitor' : status.daemon.mode));
+    const modeEl = document.getElementById('sb-mode');
+    modeEl.textContent = modeText;
+    modeEl.dataset.mode = status.daemon.mode;
+    document.getElementById('sb-engine').textContent = t('status.engine', { v: status.engine.kind });
+    document.getElementById('sb-frozen').textContent = t('status.frozen', { n: status.frozen.app_count });
+    renderBanners(status);
+  }
+
+  /* ---------------------------------------------------------- 資料抓取 --- */
+  async function loadStatus() {
+    const status = await call(['status']);
+    renderStatus(status);
+    return status;
+  }
+
+  async function loadList() {
+    const view = IT.views.process.state.view;
+    if (view === 'flat') {
+      const data = await call(['list-processes', '--filter', 'all']);
+      IT.views.process.render(null, data.entries || []);
+    } else {
+      const data = await call(['list-apps', '--filter', 'all']);
+      IT.views.process.render(data.entries || [], null);
+    }
+  }
+
+  async function loadPageData() {
+    if (pages[current] === 'process') {
+      await Promise.all([loadStatus(), loadList()]);
+    } else if (pages[current] === 'whitelist') {
+      await IT.views.whitelist.refresh();
+    } else if (pages[current] === 'settings') {
+      await IT.views.settings.load();
+    }
+  }
+
+  async function refresh(force) {
+    if (busy && !force) return;
+    if (document.hidden) return;
+    busy = true;
+    try {
+      await loadPageData();
+    } catch (e) {
+      IT.core.toast(t('common.failed', { msg: e.message }), true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function loop() {
+    clearTimeout(timer);
+    const interval = pages[current] === 'process' ? 1500 : 3000;
+    timer = setTimeout(async () => {
+      await refresh();
+      loop();
+    }, interval);
+  }
+
+  /* ------------------------------------------------------------ 綁定 --- */
+  function bindNav() {
+    document.getElementById('nav').addEventListener('click', (ev) => {
+      const tab = ev.target.closest('.tab');
+      if (!tab) return;
+      goPage(pages.indexOf(tab.dataset.page));
+    });
+    // 導覽列的鏡面高光（rAF 節流）
+    const nav = document.getElementById('nav');
+    let raf = 0;
+    const track = (ev) => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const rect = nav.getBoundingClientRect();
+        nav.style.setProperty('--gx', ((ev.clientX - rect.left) / rect.width * 100).toFixed(1) + '%');
+        nav.style.setProperty('--gy', ((ev.clientY - rect.top) / rect.height * 100).toFixed(1) + '%');
+      });
+    };
+    nav.addEventListener('pointerdown', track);
+    nav.addEventListener('pointermove', (ev) => { if (!ev.buttons) track(ev); });
+
+    const search = document.getElementById('process-search');
+    search.addEventListener('input', () => IT.views.process.setSearch(search.value));
+    document.getElementById('process-filters').addEventListener('click', (ev) => {
+      const chip = ev.target.closest('.chip');
+      if (chip) IT.views.process.setFilter(chip.dataset.filter);
+    });
+    for (const seg of document.querySelectorAll('#page-process .seg[data-view]')) {
+      seg.addEventListener('click', () => IT.views.process.setView(seg.dataset.view));
+    }
+    document.getElementById('sb-refresh').addEventListener('click', () => refresh(true));
+
+    const wlSearch = document.getElementById('wl-search');
+    if (wlSearch) wlSearch.addEventListener('input', () => IT.views.whitelist.setSearch(wlSearch.value));
+    const manualToggle = document.getElementById('wl-manual-toggle');
+    if (manualToggle) manualToggle.addEventListener('click', () => {
+      const box = document.getElementById('wl-manual');
+      box.hidden = !box.hidden;
+      if (!box.hidden) document.getElementById('wl-manual-input').focus();
+    });
+    const manualAdd = document.getElementById('wl-manual-add');
+    if (manualAdd) manualAdd.addEventListener('click', () => IT.views.whitelist.addManual());
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
+  }
+
+  /* ---------------------------------------------------------- 啟動 --- */
+  async function boot() {
+    let savedLang = 'auto';
+    try { savedLang = localStorage.getItem('itomb.lang') || 'auto'; } catch (e) {}
+    const detected = savedLang === 'auto' ? IT.i18n.detect() : savedLang;
+    IT.i18n.setLang(detected);
+
+    // 版本號（給關於卡片與更新檢查用）。
+    try {
+      const version = await call(['version']);
+      IT.state.version = version.version || '';
+    } catch (e) { IT.state.version = '2.0.0'; }
+
+    IT.views.settings.bind();
+    bindNav();
+    goPage(0, true);
+    await refresh(true);
+    document.body.classList.remove('booting');
+    loop();
+  }
+
+  IT.app = { boot, refresh, refreshList: () => refresh(true), goPage, get status() { return lastStatus; } };
+  document.addEventListener('DOMContentLoaded', () => {
+    boot().catch((e) => {
+      IT.core.toast(String(e && e.message ? e.message : e), true);
+      document.body.classList.remove('booting');
+    });
+  });
+})();

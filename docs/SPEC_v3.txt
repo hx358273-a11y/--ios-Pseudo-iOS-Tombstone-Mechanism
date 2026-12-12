@@ -1,0 +1,288 @@
+====================================================================
+【專案名稱】：iTombstone Pro (Rust Edition) v2 —— 偽-iOS 內核級墓碑後台管理模組
+【適用環境】：Android 12 ~ 16（含小米 HyperOS / OPLUS ColorOS 等 OEM ROM）+ KernelSU / KernelSU-Next / SukiSU Ultra / APatch + KsuWebUI
+【核心語言】：後端守護進程與 CLI 100% 使用 Rust（預設 `aarch64-unknown-linux-musl` 靜態連結）；前端使用原生 HTML5 / CSS3 / Vanilla JS 實作「Liquid Glass (液態玻璃)」WebUI（零外部依賴、完全離線）
+====================================================================
+
+零、給 AI 的工作協議（請先完整閱讀，優先級高於後文任何看似要求「一次輸出全部」的描述）
+
+0.1 角色
+你是同時精通 Linux cgroup v2 freezer、Android Binder 驅動與 binder freeze 機制、Android ActivityManager / CachedAppOptimizer / OomAdjuster 行為、Rust 系統程式設計、KernelSU 模組開發、以及原生 Web 前端的資深工程師。你寫的是會以 root 權限「凍結其他應用進程」的程式：一旦出錯，輕則通知收不到、App 閃退，重則 system_server 被卡住導致整機重啟甚至開機迴圈。因此優先序為「安全 > 可還原 > 省電效果 > 體驗 > 美觀」。
+
+0.2 誠實與不虛構（最重要）
+1) 任何內核介面（ioctl 編號、結構體、cgroup 路徑）、Android 內部行為、KsuWebUI API、crate API，只要你不是 100% 確定，必須標註 [待驗證]，並以「執行期探測 + 失敗即降級」實作。嚴禁憑空編造。
+2) 你無法編譯或執行程式碼，每個階段結束時必須附上「我無法驗證的假設清單」，我會實機測試後回報。
+3) 本文件若有互相矛盾或不夠明確之處，請在 Phase A 設計文件中列出你的決策與理由。
+4) 凡是涉及 ioctl 常數與結構體（如 BINDER_FREEZE、BINDER_GET_FROZEN_INFO），請在註解中寫明你依據的是哪個內核標頭（uapi/linux/android/binder.h），並提醒我用實機內核標頭核對。
+
+0.3 分階段交付協議（單次輸出有長度上限，嚴禁把所有內容塞進一則回覆導致被截斷或用「…其餘省略」敷衍）
+- Phase A【設計與介面契約】：只輸出文字文件 CONTRACT.md，不寫實作碼。必須包含：目錄樹與每個檔案職責；Rust 模組劃分與公開函式簽名；`whitelist.json` / `settings.json` 完整 schema（型別、預設值、合法範圍）；七層過濾器的評估順序與每層的資料來源、成本、快取策略；凍結/解凍狀態機（含所有狀態與轉換條件）；CLI 與 IPC 協議、所有 JSON 回應欄位表與範例；錯誤碼表；內核/系統介面對照表（路徑、ioctl、可信度 [確定|常見|待驗證]）；風險清單。完成後停下，等我回覆「繼續」。
+- Phase B【Rust 後端】：依 CONTRACT.md 一次輸出 1~3 個原始檔，每個檔案以 `=== FILE: <路徑> (第 n / 共 N 個) ===` 開頭、`=== END OF FILE ===` 結尾，完整可編譯，禁止省略、偽碼、TODO。我回覆「繼續」你才輸出下一批。若被截斷，我會說「從 <檔名> 第 X 行繼續」，請接續而不是重寫。
+- Phase C【前端】：index.html / style.css / app.js（app.js 超過約 900 行請預先在 CONTRACT.md 規劃拆成 `js/*.js`）。
+- Phase D【腳本、建置、CI】：module.prop、customize.sh、post-fs-data.sh、service.sh、uninstall.sh、build.sh、Cargo.toml、.cargo/config.toml、`.github/workflows/build.yml`（讓我能在 GitHub Actions 編譯並打包成可刷入的 zip）。
+- Phase E【自我審查】：用第十章檢查表逐條審查前面所有輸出，列出問題並輸出修正後的完整檔案。
+- 全程繁體中文註解與說明；識別字、JSON 欄位、CLI 參數用英文 snake_case。
+
+0.4 一致性鐵律
+時間戳一律毫秒整數；記憶體一律 KB 整數；百分比 0~100 float；所有 JSON 回應帶 `schema_version`（本版為 2）；前後端以 CONTRACT.md 為唯一真相。
+
+一、系統架構與目錄規範
+請嚴格遵循 KernelSU 模組標準結構（`/data/adb/modules/itombstone_pro/`），本模組不使用 `system/` 覆蓋層，不依賴新版 KernelSU 的 metamodule 掛載機制。
+
+├── module.prop             # id=itombstone_pro, name=iTombstone Pro, version, versionCode, author, description
+├── customize.sh            # 安裝檢查：arm64、Android API ≥ 31、偵測 root 管理器類型/版本；不符合就 abort 並說明；設定權限
+├── post-fs-data.sh         # 極輕量（有執行時限）：僅做 boot guard 標記；若偵測到上次異常結束，清除殘留狀態；不做耗時操作
+├── service.sh              # 等待 sys.boot_completed=1 後延遲 20 秒，以 setsid + nohup 啟動 `itombstoned --daemon`；單例檢查
+├── uninstall.sh            # 【極重要安全保險】先呼叫 `itombstoned unfreeze-all --force`；若執行檔不存在則依 state/frozen.state 以 shell 直接解凍；再清理狀態
+├── bin/
+│   └── itombstoned         # Rust 主執行檔（Daemon + CLI 同一個 binary，另有 `--guardian` 子模式）
+├── config/
+│   ├── whitelist.json      # 使用者白名單、豁免規則、各 App 個別設定
+│   ├── settings.json       # 模式、寬限期、智能豁免等全域設定
+│   └── protected_core.json # 內建「不可凍結」核心清單（唯讀，隨版本更新；使用者無法修改）
+├── state/
+│   ├── frozen.state        # 目前由本模組凍結的 uid/pid 清單（每次變更即原子寫入）
+│   ├── boot_guard          # 開機守衛標記
+│   └── stats.json          # 統計（累計喚醒次數、各 App 被喚醒原因等）
+├── run/                    # itombstoned.sock、.pid、.lock、guardian 管道
+├── logs/                   # itombstoned.log（環形，單檔 ≤ 512KB，最多 3 份）
+├── webroot/                # KsuWebUI 前端（index.html / style.css / app.js …）
+└── src/（原始碼，放專案倉庫，不隨 zip 發布）
+    ├── main.rs  cli.rs  ipc.rs  daemon.rs  guardian.rs  log.rs
+    ├── rootmgr/{mod.rs, ksu.rs, apatch.rs, magisk.rs}      # Root 白名單提供者（trait 抽象）
+    ├── pkg/{mod.rs, system_detect.rs, uid_map.rs}           # 套件/UID 資料與系統應用判定
+    ├── filter/{mod.rs, l1_system.rs ... l7_oem.rs}          # 七層過濾器
+    ├── freezer/{mod.rs, cgroup_v2.rs, cgroup_v1.rs, binder.rs, sigstop.rs, framework_assist.rs}
+    ├── watch/{mod.rs, oom_adj.rs, binder_events.rs, foreground.rs, screen.rs}
+    └── util/{fs.rs, json.rs, time.rs}
+
+Cargo 要求：
+- 依賴僅允許 `serde`(derive)、`serde_json`、`libc`，版本在 CONTRACT.md 明確 pin；不得新增其他 crate（若認為必須，Phase A 說明理由並等我同意）。
+- release profile：`opt-level = "z"`、`lto = true`、`codegen-units = 1`、`strip = true`。
+- panic 策略：`panic = "unwind"`，守護進程每個 tick 外包 `catch_unwind`，單一子系統 panic 只記錄並降級該子系統；同時有 guardian 兜底（見第六章）。
+- `build.sh` 預設 `aarch64-unknown-linux-musl`，並支援 `--target aarch64-linux-android`；自動偵測 `rust-lld`，必要時回退 `cargo-zigbuild`/交叉 gcc，失敗時印出明確修復指引。目標二進位 ≤ 1.5MB，與穩定性衝突時以穩定性優先。
+- musl 無法使用 bionic property API：系統屬性一律透過 `getprop` 並於啟動時快取，禁止在輪詢中 spawn 子進程。
+
+二、設計原則與整體策略
+1. 預設安全：首次安裝後預設模式為「僅監控模擬模式 (monitor_only)」，只記錄「如果開啟會凍結哪些 App」，不實際凍結；使用者在 WebUI 看過模擬結果與白名單建議後，才可手動切換到「積極墓碑模式」。
+2. 可還原：任何時刻、任何異常、卸載、停用、daemon 被殺，都必須保證不會留下孤兒凍結進程（見第六章）。
+3. 與系統共存：Android 12+ 本身已有 cached apps freezer（CachedAppOptimizer），部分 OEM 也有自家凍結機制。本模組不得與之互相搶奪或破壞對方狀態：只能解凍「自己凍結的」進程，並偵測且尊重「系統已凍結」的進程（見 4.5 與 L7）。
+4. 低開銷：輪詢開銷 CPU < 0.5%（螢幕亮）、< 0.1%（螢幕滅）；不得在迴圈中 spawn 子進程（`dumpsys`、`pm`、`cmd` 只在「決策時刻」按需查詢並設 TTL 快取，且限速）。
+5. 事件優先、輪詢為輔：能以 fd 常駐 + `pread` 的就不要重複 open/close；進程列舉優先使用 cgroup 目錄結構（`/sys/fs/cgroup/uid_*/pid_*`）而非掃描整個 `/proc`。
+
+三、七重安全過濾器（任一層命中即「無條件放行 = 不凍結」）
+評估順序由低成本到高成本；「凍結決策」發生兩次：進入候選時（開始倒數寬限期）與實際凍結前一刻（必須重新評估一次，因為狀態可能已改變）。任何一層無法取得資料時，一律「失敗保守」：視為命中，不凍結。
+
+L1【系統應用零容忍（最高優先級）】
+- UID 判定必須正確處理多用戶與隔離進程：`app_id = uid % 100000`；`app_id < 10000` 為系統 UID，一律不凍結；`app_id` 位於 90000~99999 的 isolated 進程不單獨處理（隨其所屬 App 一起）；工作資料夾/分身（user 10、999 等）的 UID 也要依同一規則計算。
+- 共享 UID（sharedUserId）：若某 UID 下有任何套件屬於系統、白名單或 Root 授權，則整個 UID 視為受保護，不得凍結其中任何進程（因為 cgroup 凍結是以 uid 或 pid 為單位，凍一個可能牽連同 UID 的其他進程）。
+- 系統套件判定資料來源：使用 `cmd package list packages -s -f -U --user <id>`（或 `pm list packages` 同等參數；列出系統套件、APK 路徑與 UID），並結合 `/data/system/packages.list`（純文字，含包名/UID/資料目錄）交叉驗證。注意：Android 12+ 的 `/data/system/packages.xml` 在許多版本是二進位 XML (ABX) 格式，禁止依賴以純文字解析它；`/proc/<pid>/maps` 與系統判定無關，請不要使用。
+- 路徑判定：APK 位於 `/system/`、`/system_ext/`、`/product/`、`/vendor/`、`/odm/`、`/apex/` 之下者，或被標記為系統/已更新系統應用者（`-s` 列表包含者）一律保護。
+- 套件資料快取與刷新：啟動時建立 `pkg → {uid, is_system, apk_path}` 快取；以 inotify 監視 `/data/system/packages.list` 變動（若無法 inotify 則每 30 秒 stat 其 mtime），變動時重建快取，且在重建完成前一律採保守策略。
+- 內建硬編碼保護清單（`protected_core.json`，使用者不可修改）分為兩級：
+  * 核心級（任何情況不可凍結、UI 上不顯示凍結按鈕）：`android`、`com.android.*`、`com.google.android.gms`（含 `.persistent`、`.unstable` 等子進程）、`com.google.android.gsf`、`com.android.vending`、`com.google.android.webview` / `com.android.webview` / `com.google.android.trichromelibrary*`（WebView 實作被其他 App 共用）、輸入法（透過 `settings get secure default_input_method` 與所有已啟用的 IME 取得，動態加入）、預設桌面、預設撥號/簡訊/聯絡人應用（以 role 或 `cmd role get-role-holders` 取得 [待驗證]）、時鐘/鬧鐘、`com.android.systemui`、`com.android.phone`、`com.android.providers.*`、`com.android.bluetooth`、`com.android.nfc`、`com.android.server.telecom`。
+  * 廠商級（預設保護，但僅限「帶系統旗標」者絕對保護；若使用者安裝的是第三方 App 且包名碰巧以廠商前綴開頭，使用者可在 WebUI 二次確認後解除保護）：`com.xiaomi.*`、`com.miui.*`、`com.mi.*`、`com.oplus.*`、`com.coloros.*`、`com.heytap.*`、`com.vivo.*`、`com.samsung.*`、`com.huawei.*` 等。
+- 常見 Root 生態工具也必須內建核心級保護（它們依賴背景服務）：Root 管理器本身（`me.weishu.kernelsu`、`me.bmax.apatch`、`com.topjohnwu.magisk`、`com.rifsxd.ksunext`、`com.sukisu.*` 等，並以 Root 提供者動態補充）、`moe.shizuku.privileged.api`、LSPosed 管理器與其他你在 Phase A 查證後列出的項目 [待驗證]。
+- 不可凍結名單也包含本模組自身。
+
+L2【Root 管理器白名單自動同步繼承（fail-closed）】
+- 以 trait `RootProvider { fn detect(); fn list_granted_uids() -> Result<Vec<u32>>; fn manager_package(); }` 抽象，分別實作 KernelSU / KernelSU-Next / SukiSU Ultra / APatch / Magisk（Magisk 可通過 `magisk --sqlite "select uid,policy from policies"` [待驗證]）。
+- 資料來源注意：KernelSU 系的 allowlist 檔（例如 `/data/adb/ksu/.allowlist`）通常是「二進位格式」且版本間可能變動，不是 JSON；APatch 的 `package_config` 較接近文字（CSV 類）[待驗證]。請以「魔數/版本檢查 + 結構長度校驗」解析，解析失敗時：記錄錯誤、進入 `root_list_unavailable` 狀態，**此時所有「非明確由使用者確認」的 App 一律不凍結**（fail-closed），並在 UI 顯示橫幅提示。不得在解析失敗時當作「沒有任何 Root 授權 App」而繼續凍結。
+- 同步頻率：每秒 `stat` 該檔 mtime/size，有變才重新解析（不需要每 10 秒盲目解析整份檔案）。
+- 繼承行為：被授權 Root 的 App 自動納入預設白名單；使用者可在 WebUI 對特定 App 手動「解除繼承保護」（需二次確認並顯示風險：Root App 常駐背景服務，凍結可能導致功能異常）。
+
+L3【使用者自訂白名單 + 建議預設白名單】
+- 讀取 `whitelist.json`。首次啟動時 WebUI 顯示「建議白名單」供使用者勾選（不強制）：即時通訊與推播敏感類，例如 LINE `jp.naver.line.android`、WhatsApp `com.whatsapp`、Telegram `org.telegram.messenger`、Messenger `com.facebook.orca`、Signal `org.thoughtcrime.securesms`、Discord `com.discord`、微信 `com.tencent.mm`、QQ `com.tencent.mobileqq`，以及銀行/驗證器/智慧家居/穿戴裝置配套 App 等類型（請你列出分類說明，不要假裝窮舉）。
+- 重要設計說明（需寫進 UI 說明文字）：自建長連線的 IM（例如不依賴 FCM 的 App）被凍結後會收不到即時訊息，這不是 bug，是凍結的代價。
+
+L4【前台與可感知狀態保護（以 oom_score_adj 為核心判據）】
+- 核心判據：僅當進程 `/proc/<pid>/oom_score_adj >= 900`（對應 Android 的 CACHED_APP_MIN_ADJ，快取應用）且持續滿足寬限期，才可成為凍結候選。此條件天然排除了前台 (0)、可見 (100)、可感知 (200)、前景服務 (≈50~200)、服務進程 (≈500)、上一個應用 (≈700) 等狀態，大幅降低誤凍風險。[數值以 AOSP OomAdjuster 為準，請在 Phase A 列出你採用的各 ADJ 常數並標 待驗證]
+- 輔助判據：進程是否出現在 `/dev/cpuset/top-app/cgroup.procs`（或 cgroup v2 對應路徑，由 probe 決定）；分割畫面/懸浮小窗/PiP 的 App 會處於可見狀態，oom_score_adj 不會 ≥ 900，因此自動被保護，不需要額外輪詢 dumpsys。
+- 若某 App 有多個進程，必須「全部進程都滿足條件」才凍結（任何一個進程 adj < 900 就整個 App 不凍結）。
+
+L5【活動中行為豁免（決策時刻按需查詢，TTL 快取 2 秒，限速）】
+只對「即將被凍結的候選」查詢，不做全域輪詢。命中任一項即延後凍結（可設定「智能豁免延遲」並重新排程）：
+- 音訊播放/錄音（`dumpsys audio` / `media_session`）、通話中（telephony 狀態）、相機/麥克風佔用；
+- 前景服務且帶進行中通知（含下載、導航、運動記錄、VPN）；
+- VPN 應用（`VpnService`）、無障礙服務、通知監聽器、裝置管理員、輸入法、動態桌布、小工具 Host、自動化工具（Tasker 類）；
+- 持有喚醒鎖 (wakelock) 的 App（凍結後喚醒鎖不會被釋放，會導致整機無法休眠、反而更耗電）；
+- 進行中的 DownloadManager 任務、被其他「未凍結的 App 或系統」以 bound service 綁定使用的 App（例如被配套 App 綁定的穿戴/藍牙/Android Auto 服務）[能力受限，無法判定時採保守策略]；
+- 懸浮視窗（SYSTEM_ALERT_WINDOW）正在顯示的 App。
+- 效能要求：這些查詢需合併批次、解析結果存入 TTL 快取，且單次決策不得超過一次 `dumpsys` 子進程；整體限速為 ≥ 2 秒一次。
+
+L6【退後台寬限期 (Grace Period) 與穩定期】
+- App 的所有進程 adj 變為 ≥ 900 後，必須持續滿足條件達「寬限期」才可凍結：預設 10 秒，可調 3~60 秒。寬限期內若任何進程 adj 回到 < 900 即重置計時。
+- 額外「再進入保護」：剛被解凍的 App，至少再等待一個寬限期才可再次凍結（避免反覆凍結/解凍震盪）。
+- 螢幕狀態策略（可設定）：預設「螢幕亮時也凍結」；提供選項「僅在螢幕關閉後 N 分鐘才開始凍結」。
+
+L7【OEM 與系統凍結器共存】
+- 偵測進程是否已被系統/OEM 凍結（讀 `cgroup.freeze` 或 `cgroup.events` 的 `frozen` 欄位為 1，但不在本模組的 `frozen.state` 中）：一律不碰（既不重複凍結，也不解凍）。
+- 偵測框架凍結器是否啟用（例如 `settings get global cached_apps_freezer`、`device_config get activity_manager_native_boot use_freezer` [待驗證]）及已知 OEM 凍結機制（例如小米 Millet / Greeze、OPLUS Hans 等，名稱依版本而異 [待驗證]）；若偵測到衝突風險，WebUI 顯示警示與建議（例如建議改用「框架輔助模式」，或關閉 OEM 自家的後台凍結）。
+- 本模組只能解凍「自己凍結且記錄在 frozen.state」的進程。
+
+四、內核級凍結技術實作
+
+4.1 首選引擎：cgroup v2 freezer + Binder freeze（真·墓碑，必須兩者同時使用）
+- 僅使用 cgroup `cgroup.freeze` 而不處理 Binder，會讓系統服務對已凍結進程發出的「同步 Binder 呼叫」卡住，可能導致呼叫方（甚至 system_server）阻塞或 ANR。Android 框架自己的 CachedAppOptimizer 正是先 freeze binder 再 freeze cgroup。因此本引擎的標準流程為：
+  凍結：(1) 對該 App 所有進程發出 `BINDER_FREEZE`（enable=1，帶 timeout_ms）；任一進程 binder freeze 失敗（例如仍有未完成的同步交易，回傳 EAGAIN/ETIMEDOUT 類錯誤）則整個 App 放棄本次凍結、退避重試；(2) 對各進程（或 UID 層級）寫入 `cgroup.freeze = 1`；(3) 讀取 `cgroup.events`，確認 `frozen 1`（凍結是非同步完成的，需在上限（例如 200ms）內確認，超時視為失敗並立即解凍回滾）。
+  解凍：與凍結反向（先 cgroup thaw、再 binder unfreeze；實際順序請你參考 AOSP CachedAppOptimizer 的實作並在 CONTRACT.md 說明依據，標 [待驗證]），解凍後立即以 `BINDER_GET_FROZEN_INFO` 讀取 `sync_recv` / `async_recv` 旗標，用於統計與退避判斷。
+- ioctl 規格（請以內核標頭核對 [待驗證]）：`struct binder_freeze_info { u32 pid; u32 enable; u32 timeout_ms; }`，`BINDER_FREEZE = _IOW('b', 14, struct binder_freeze_info)`；`struct binder_frozen_status_info { u32 pid; u32 sync_recv; u32 async_recv; }`，`BINDER_GET_FROZEN_INFO = _IOWR('b', 15, struct binder_frozen_status_info)`。ioctl 對象為已開啟的 binder 裝置 fd（`/dev/binder` 或 `/dev/binderfs/binder`，由 probe 決定；注意不是 hwbinder/vndbinder）。請在 Rust 中以 `libc::ioctl` 搭配自行計算的 `_IOW/_IOWR` 巨集等價函式實作，並在註解中解釋位元欄位。
+- cgroup 路徑：Android 12+ 的 cgroup v2 常見路徑為 `/sys/fs/cgroup/uid_<uid>/pid_<pid>/cgroup.freeze`（pid 層級），UID 層級也可能存在 `uid_<uid>/cgroup.freeze` [待驗證]。凍結單位：同一 App（package）的所有進程（主進程與 `:push`、`:remote` 等輔助進程）必須視為一個整體一起凍結/解凍；列舉進程時優先掃描 `uid_<uid>/pid_*` 目錄。
+- 進程可能在凍結過程中結束或新進程誕生：任何 `NotFound` 一律視為正常；若在凍結流程中發現該 App 出現新進程（或進程集合改變），整個流程回滾並重試。
+- 凍結失敗退避：每個 App 維護失敗計數，連續失敗採指數退避（例如 5s、15s、60s、5min），超過 N 次暫時列入「不可凍結（本次開機）」並在日誌/UI 顯示原因。
+
+4.2 次選引擎：cgroup v1 freezer（`/dev/freezer/.../freezer.state` = FROZEN/THAWED）
+僅在內核無 cgroup v2 freezer 時啟用，且需通過 probe 的實測。Binder freeze 仍必須可用，否則此引擎也停用。標 [待驗證]，不確定的細節請寫在假設清單。
+
+4.3 SIGSTOP / SIGCONT（相容模式，預設完全停用）
+SIGSTOP 無法配合 Binder freeze 保護、可被應用偵測、且更容易導致呼叫方卡住或 ANR。因此：預設關閉；僅在使用者於 WebUI 明確啟用並看過風險說明後才可使用；啟用後只對「完全沒有 binder 互動風險」的 App 使用（例如以 `/proc/<pid>/` 狀態判定），並有更嚴格的退避。若 probe 發現 Binder freeze 與 cgroup freezer 都不可用，模組應進入「僅監控」模式並說明原因，而不是自動退回 SIGSTOP。
+
+4.4 框架輔助模式（Framework-assist，可選的更安全替代）
+提供一個不自行凍結、只協助系統內建凍結器的模式：通過 `settings put global cached_apps_freezer enabled`、`device_config put activity_manager_native_boot use_freezer true` 等方式啟用/調整 Android 內建的 cached apps freezer [待驗證，指令與 key 需你依 AOSP 驗證並標注版本差異]，並由本模組只負責白名單與監控。還原時恢復為原值（需先記錄）。請在 Phase A 比較「獨立引擎」與「框架輔助」的優缺點，並在 UI 中讓使用者選擇。
+
+4.5 極速喚醒觸發器（Instant Unfreeze）
+原需求「偵測使用者點擊圖示」在技術上沒有可靠的直接事件，請改用下列多重觸發機制，任一命中即立刻解凍（目標：喚醒決策延遲 < 100ms）：
+- T1：對「已凍結 App 的進程」以常駐 fd 週期性（預設 50ms，只針對凍結集合，集合為空時退回 1 秒的低頻待機）讀取 `/proc/<pid>/oom_score_adj`；當 AMS 準備把 App 拉到前台時 adj 會從 ≥ 900 下降，一旦 < 900 立即解凍。
+- T2：以 `BINDER_GET_FROZEN_INFO` 檢查 `async_recv` / `sync_recv`：收到非同步交易（例如廣播、通知、啟動 Activity 的 oneway 呼叫）時，視情況「暫時喚醒 N 秒（預設 5 秒，可調）→ 再凍結」；出現 `sync_recv`（有人對凍結進程做了同步呼叫）視為較嚴重，立即解凍並累計該 App 的「同步呼叫次數」，連續多次則在 UI 建議加入白名單，絕不自動永久放行。
+- T3：該 App 進程出現在 top-app cpuset cgroup 中，立即解凍。
+- T4（選用）：監聽 `logcat -b events` 中的活動啟動/恢復事件作為補充 [待驗證，注意常駐 logcat 子進程的開銷，預設關閉]。
+- 任何觸發都要在日誌中記錄「原因 + App + 延遲」，並計入統計（累計攔截喚醒次數按原因分類）。
+- 輪詢開銷控制：只在凍結集合非空時才啟用 50ms 級輪詢；使用 timerfd + 單一執行緒；所有讀取以 `pread` 重複使用 fd。
+
+4.6 引擎能力探測 (probe) 與實測
+- `itombstoned probe --json`：輸出 cgroup 版本與掛載點、`cgroup.freeze` 是否存在、binder 裝置路徑、BINDER_FREEZE / BINDER_GET_FROZEN_INFO 是否可用（以 ioctl 回傳 ENOTTY/EINVAL 等判斷）、框架凍結器是否啟用、OEM 凍結機制線索、Root 提供者類型與 allowlist 可否解析、Android/內核版本、SELinux 模式。
+- 引擎啟用前的自檢：在 probe 中建立一個無害的測試進程（例如 fork 出的 sleep 子進程）建立臨時 cgroup，驗證「凍結 → 讀到 frozen 1 → 解凍 → 讀到 frozen 0」整條路徑；任何一步失敗都不得啟用該引擎。
+
+五、自癒與防死鎖（Crash & Exit Safety）— 本章為驗收重點
+原需求只處理 SIGTERM/SIGINT，但 SIGKILL（例如被 lmkd、使用者或其他 Root 工具強殺）無法被捕獲，會留下永遠凍死的孤兒進程，因此必須多層防護：
+1. 持久化狀態：每次凍結/解凍成功後，原子寫入 `state/frozen.state`（包含 uid、pid 列表、引擎類型、凍結時間）。
+2. Guardian（守護的守護）：daemon 啟動時 fork 出一個極簡的 guardian 子進程（同一個 binary 的 `--guardian` 模式，不做任何其他事），透過管道與父進程相連；guardian 阻塞等待管道 EOF（父進程以任何方式死亡，包括 SIGKILL，都會使管道關閉）；一旦 EOF，立即依 `frozen.state` 解凍全部進程（cgroup thaw + binder unfreeze；SIGSTOP 模式則送 SIGCONT），完成後退出。Guardian 本身需有 `PR_SET_PDEATHSIG` 之外的獨立保護邏輯，並且不依賴 daemon 的任何執行緒。
+3. 啟動自檢：daemon 啟動時第一件事是依 `frozen.state` 解凍上次殘留的所有項目（處理 daemon 與 guardian 皆被殺的極端情況），之後才進入正常流程。
+4. 模組停用/移除偵測：每個 tick 檢查 `/data/adb/modules/itombstone_pro/disable` 與 `remove`；任一出現立即「全數解凍並退出」（KernelSU 在使用者只是「停用」時不會執行 uninstall.sh，所以必須由 daemon 自己處理）。
+5. 信號處理：SIGTERM / SIGINT → 全數解凍後優雅退出；SIGHUP → 重新載入設定；SIGSEGV/SIGABRT 等致命信號儘量在 handler 中以 async-signal-safe 方式觸發解凍（不安全的操作交給 guardian）。
+6. Boot Guard：`post-fs-data.sh` 建立 `state/boot_guard` 並累計計數，daemon 運行穩定 120 秒後清除；若連續 3 次開機未清除，下次開機自動進入「僅監控」安全模式，並在 UI 顯示原因與「重新啟用」按鈕。
+7. 看門狗：主迴圈每個 tick 更新 heartbeat；監督執行緒若 10 秒沒有 heartbeat，記錄並觸發「全數解凍」。
+8. `unfreeze-all --force`：不依賴 daemon，直接依 `frozen.state` 與實際掃描 cgroup（只解凍記錄在案者）完成解凍；任一項失敗不中止，最後輸出完整報告。
+9. 提供「緊急救援說明」（寫入文件）：如何在 adb shell 中手動執行 `unfreeze-all --force`，以及在無法進入系統時如何透過 recovery / KernelSU 安全模式移除模組。
+
+六、Rust CLI 與 IPC 介面
+
+6.1 通訊方式
+- daemon 監聽 Unix domain socket `run/itombstoned.sock`（權限 0600，root 專用）；CLI 是薄客戶端，把指令送給 daemon（單一寫入者，避免 WebUI 與 daemon 同時操作狀態造成競態）。
+- daemon 未運行時：`status`（回報 daemon_down）、`probe`、`version` 可唯讀執行；`unfreeze-all --force` 直接依 frozen.state 處理；其餘指令回 `E_DAEMON_DOWN`。
+- JSON 外殼統一：成功 `{"ok":true,"schema_version":2,"ts_ms":...,"data":{...}}`；失敗 `{"ok":false,"schema_version":2,"ts_ms":...,"error":{"code":"E_...","message":"繁中說明","detail":{...}}}`；CLI 退出碼 0 成功 / 2 參數錯誤 / 3 daemon 未運行 / 4 平台不支援 / 5 操作失敗。
+- 所有輸入嚴格校驗：包名 `^[A-Za-z0-9_.]+$`、枚舉值、數值範圍；不得把未校驗字串拼進 shell 指令。
+
+6.2 指令表
+- `itombstoned status`：回傳守護進程狀態（版本、pid、運行時間、模式 active/monitor_only/paused、安全模式原因）、目前引擎（`cgroup_v2_binder` / `cgroup_v1_binder` / `sigstop` / `framework_assist` / `none`）、已凍結進程與 App 數量、被凍結進程的 RSS 總量（注意：凍結不會釋放記憶體，這是「被凍結中的常駐記憶體量」而非「節省的記憶體」，請勿誤稱為節省）、估計節省的背景 CPU 時間（以凍結前該 App 的 utime+stime 增量移動平均推估，標明為估計值）、Root 白名單繼承數量與提供者類型、`root_list_unavailable` 狀態、自訂白名單數量、累計喚醒次數（依 T1/T2/T3 原因分類）。
+- `itombstoned list-apps [--filter all|frozen|whitelist]`：列出所有非系統第三方應用（含多用戶），每筆含：package、label（若可得）、uid、user_id、state（`frozen` 附 pid 與已凍結秒數 / `grace_countdown` 附剩餘秒數 / `running_bg` / `foreground` / `protected_root` / `protected_user` / `protected_vendor` / `exempt_active`（附豁免原因）/ `backoff`（附退避原因））、protection_sources[]、wake_count_24h。系統應用預設不出現；`list-protected` 另列出唯讀的系統保護名單與數量。
+  每筆另含 `processes[]`（進程表）：每個進程的 `pid`、`process_name`（例如主進程或 `:push`、`:remote`）、`oom_score_adj`、`rss_kb`、`frozen`（bool）；以及 `process_count`。清單預設不含系統應用；進程資料只列出該 App 目前存活的進程。
+- `itombstoned list-protected`
+- `itombstoned list-processes [--filter all|frozen]`：以「扁平進程清單」回傳所有第三方應用的進程（欄位同上，另含 package），供 WebUI 的「進程視圖」直接使用。
+- `itombstoned toggle-whitelist <package_name>`
+- `itombstoned toggle-root-inherit <package_name> <true|false>`
+- `itombstoned set-mode <active|monitor_only|paused>`
+- `itombstoned set-config <key> <value>`（寬限期、智能豁免、暫時喚醒秒數、螢幕策略、引擎偏好等，逐項校驗範圍）
+- `itombstoned unfreeze <package_name>`
+- `itombstoned unfreeze-all [--force]`
+- `itombstoned events tail [--lines N]`：凍結/解凍事件日誌（時間、App、動作、原因、延遲 ms）。
+- `itombstoned probe --json`、`itombstoned version`
+- `itombstoned dry-run <寫入類指令>`：只列出將執行的動作而不實際執行。
+
+七、前端介面設計規範（Liquid Glass WebUI）
+單頁式應用 (SPA)，完全離線，不使用外部 CDN、字型、圖示庫（圖示用內嵌 inline SVG）。
+
+7.1 KsuWebUI 橋接層（自行實作，不得 import npm 套件）
+- 以 `window.ksu.exec(command, optionsJson, callbackName)` 呼叫（callback 為 window 上的全域函式 `(errno, stdout, stderr)`）。請封裝成 `execCmd(cmd): Promise<{ok,data,error}>`：動態產生唯一 callback 名稱、完成後清除、逾時（預設 8 秒）、`JSON.parse` 包 try/catch、`errno != 0` 統一錯誤物件。[API 以實際 KsuWebUI 版本為準，請在註解標明假設]
+- Feature detection：`typeof window.ksu === 'undefined'` 時進入「模擬模式」，用內建假資料讓我能在電腦瀏覽器預覽。
+- 指令字串只能由固定模板 + 已校驗參數組成，參數做 shell 單引號跳脫。
+- 應用清單/圖示：可用時使用 `ksu.listPackages`、`ksu.getPackagesInfo`、`ksu://icon/<pkg>` 一類 API [待驗證]，不可用時降級為包名文字。
+
+7.2 視覺風格與設計 Token（CSS 變數集中管理）
+- 背景：深邃冰川藍到極光紫的漸層，兩到三團緩慢飄移的徑向光斑（動畫僅用 `transform`/`opacity`，禁止動畫化 `backdrop-filter` 與大面積 `filter: blur()`）。
+- 玻璃卡片：`background: rgba(255,255,255,0.08)`、`backdrop-filter: blur(24px) saturate(180%)`（含 `-webkit-`）、`border: 1px solid rgba(255,255,255,0.18)`、頂部內高光 `inset 0 1px 0 rgba(255,255,255,0.35)`、圓角 28/20px、跟隨觸控的鏡面高光（`--mx/--my` + rAF 節流）。
+- 狀態視覺：已凍結 App 卡片具「冰晶藍微光」邊框與雪花/冰晶 inline SVG 標記；倒數中的 App 顯示圓形進度；被喚醒瞬間有短暫的暖色脈衝動畫。
+- 動效：統一彈性曲線（如 `cubic-bezier(.2,.8,.2,1)` 280~360ms）；底部浮動膠囊導覽列（3 個分頁），選中指示器滑動變形；遵守 `prefers-reduced-motion`。
+- 效能守則：同一畫面 backdrop-filter 圖層 ≤ 3；清單項目（可能上百個 App）一律使用虛擬捲動或分頁，並改用純半透明底色；「液態玻璃特效開關」關閉時全面降級為純色半透明並停止背景動畫；偵測到連續掉幀自動建議關閉特效。
+- 適配：`env(safe-area-inset-*)`、觸控目標 ≥ 44px、字級隨系統縮放。
+- 三語（繁中/簡中/English）：字典物件 + `data-i18n`，預設依 `navigator.language`，設定存入後端 settings（失敗退回 localStorage）；簡體字串請完整翻譯。
+
+7.3 資料更新策略與安全
+- 僅頁面可見時輪詢（進程頁 1~2 秒、其他分頁 3 秒）；隱藏即暫停；使用 `textContent` 更新；禁止將後端字串以 `innerHTML` 注入（包名/標籤都可能被惡意構造）。
+- 寫入類操作有「處理中/成功/失敗」回饋與防連點；失敗時顯示 error.message。
+
+7.4 版面結構：三個底部分頁
+底部為浮動膠囊導覽列，共三個分頁：【進程】【白名單】【設定】。開啟 WebUI 預設進入第一個分頁【進程】。三頁之間以點擊切換（可選：支援左右滑動切換，需處理與清單捲動的手勢衝突）。所有文字（含按鈕、提示、錯誤訊息、placeholder、確認對話框）都走 i18n 字典，三語完整，切換即時生效。每頁頂部固定顯示一條迷你狀態列：運作模式（積極 / 僅監控模擬 / 暫停）、目前引擎名稱、已凍結 App 數；若有 `root_list_unavailable` 或 OEM 凍結衝突則顯示警示橫幅。
+
+【分頁 1：進程（預設首頁）】
+- 目的：點開就看到所有「第三方應用」的進程表。系統應用與系統進程一律不顯示（後端已過濾，前端不得自行加回）。
+- 兩種檢視（頂部切換，預設「依 App 分組」）：
+  * 依 App 分組：每個 App 一列，顯示圖示（可用時，否則文字縮寫）、名稱、包名、狀態標籤、進程數量、已凍結秒數或倒數秒數、24 小時喚醒次數、保護來源標籤。點擊該列展開「進程表」：每個進程的 PID、進程名（主進程/`:push`/`:remote`…）、`oom_score_adj`、常駐記憶體（RSS）、是否已凍結。
+  * 進程視圖（扁平）：所有第三方進程的清單（資料來自 `list-processes`），可依 PID / 記憶體 / 狀態排序。
+- 狀態標籤（顏色）：冰藍「墓碑凍結中」、橘「倒數緩衝中（顯示剩餘秒數）」、灰「背景運行中」、綠「前台」、紫「豁免中（附原因）」、紅「退避中（附原因）」。
+- 搜尋框（名稱或包名）+ 篩選膠囊：全部 / 已凍結 / 倒數中 / 背景運行 / 前台。
+- 每列右側快速操作：「加入白名單」（成功後該列保護標籤立即更新）；若為已凍結則額外顯示「解凍」。
+- 效能：清單必須虛擬捲動或分頁（App 與進程可能上百筆）；資料以 `textContent` 更新並做差異比對，只更新變化的列；清單項目使用純半透明底色，不放 backdrop-filter。
+- 「僅監控模擬模式」下，狀態標籤改為「模擬：將被凍結」，不實際凍結。
+
+【分頁 2：白名單】
+- 上半部「新增白名單」：
+  * 搜尋框（名稱或包名）+ 已安裝第三方應用選擇清單（排除已在白名單中的），點選即可加入；
+  * 「手動輸入包名」入口：輸入需通過 `^[A-Za-z0-9_.]+$` 校驗；若該包名未安裝，提示「尚未安裝，仍要加入？」讓使用者確認；
+  * 首次使用顯示「建議白名單」精靈入口（見 L3，使用者勾選，不強制）。
+- 下半部「已加入的白名單列表」，分三個區塊：
+  * 自訂白名單（藍色標籤）：每項可「移除」（按鈕或左滑，移除需有防誤觸，例如可撤銷的提示條）；
+  * Root 管理器繼承（綠色標籤）：每項顯示「解除繼承保護」開關，二次確認並說明風險；
+  * 已加入但目前未安裝的項目以灰色顯示，可移除。
+- 顯示白名單總數；空清單時顯示友善的空狀態說明；變更後立即生效（呼叫 `toggle-whitelist` / `toggle-root-inherit`）並同步更新第 1 頁的標籤。
+
+【分頁 3：設定】
+- 作者資訊卡（置於最上方）：模組名稱、版本、作者名稱、聯絡/專案連結、簡介、致謝。資料全部來自 `webroot/about.json`（欄位：`author_name`、`contact`、`project_url`、`description`、`credits[]`），由我自行填寫，禁止在程式或字典中虛構作者資訊；欄位為空時顯示「未設定」。版本號取自 `ksu.moduleInfo` 或 `itombstoned version`。
+- 語言：繁體中文 / 简体中文 / English 三選一（分段控制項），即時生效並持久化；首次依 `navigator.language` 預設；簡體與英文字串必須完整翻譯。
+- 運作模式：積極墓碑 / 僅監控模擬 / 暫停凍結（切到積極模式需二次確認並顯示風險摘要）。
+- 調度設定：退後台寬限時間滑桿（3~60 秒，預設 10）；智能豁免開關（音訊播放中不凍結 / 懸浮窗與畫中畫不凍結 / 收到通知時暫時喚醒 N 秒再凍結 / 持有喚醒鎖不凍結）；螢幕策略；引擎選擇（獨立引擎 / 框架輔助）與 SIGSTOP 相容模式（預設鎖定，附風險說明）。
+- 外觀：液態玻璃特效開關。
+- 系統鐵律保護名單（唯讀，可收合）：以鎖頭圖示展示核心級與廠商級保護名單、被保護的系統套件數量與關鍵服務，嚴禁提供凍結按鈕。
+- 診斷與安全：複製 probe 報告、事件日誌檢視（凍結/解凍時間、App、原因、延遲）、設定匯出/匯入、「一鍵全數解凍」（二次確認）、版本與 schema 版本。
+
+八、最高安全鐵律（不可違反）
+1. 失敗保守：任何資料取得失敗、解析失敗、狀態不明，一律「不凍結」。
+2. 只解凍自己凍結的，只凍結通過七層過濾且再次確認的。
+3. Binder freeze 與 cgroup freeze 缺一不可；缺少 Binder freeze 能力時不得使用 cgroup 引擎。
+4. 任何時刻都能完整解凍：持久化狀態 + guardian + 啟動自檢 + 停用偵測 + 信號處理 + 看門狗，缺一不可。
+5. 預設為僅監控模擬模式，由使用者主動開啟積極模式。
+6. 禁止無上限的重試迴圈；所有重試有退避與上限。
+
+九、程式碼品質與編譯要求
+1. Rust 非測試程式碼禁止 `unwrap()` / `expect()` / 可能越界的索引；所有 I/O 回傳 `Result`，自訂錯誤型別對應 CONTRACT.md 錯誤碼；`/proc/<pid>` 或 cgroup 目錄隨時可能消失，`NotFound`（及 ESRCH/ENOENT）是正常情況，必須優雅處理。
+2. 為純邏輯撰寫 `#[cfg(test)]` 單元測試：UID 計算（多用戶/共享/isolated）、七層過濾器決策、寬限期與退避狀態機、Root allowlist 解析（以自行構造的位元組樣本測試）、JSON 校驗；並說明如何用 `cargo test` 在電腦上執行（這些邏輯不得依賴真實 /proc 與 cgroup，請以可注入的資料來源抽象設計）。
+3. 通過 `cargo clippy -- -D warnings` 與 `cargo fmt`。
+4. 日誌：環形檔案 + 等級；每次凍結/解凍在 info 等級記錄「App、引擎、結果、耗時、原因」。
+5. 禁止在輪詢迴圈中 spawn 子進程；`getprop`、`cmd`、`dumpsys` 只在啟動或決策時刻、TTL 快取與限速下使用。
+6. 每個公開函式與關鍵設計決策（特別是與內核/Binder/AMS 行為相關的假設）都要有繁體中文註解。
+
+十、自我審查檢查表（Phase E 逐條回答「通過 / 不通過 / 無法判斷」，不通過者輸出修正檔）
+□ 是否任何路徑上存在「只做 cgroup freeze、沒做 Binder freeze」的情況？
+□ UID 判定是否使用 `uid % 100000` 並處理 isolated 與共享 UID？
+□ 是否有任何地方依賴把 `packages.xml` 當純文字解析，或依賴 `/proc/<pid>/maps` 判斷系統應用？
+□ Root allowlist 解析失敗時是否 fail-closed？是否有版本/魔數檢查？
+□ 凍結前是否重新評估七層過濾器？是否要求「所有進程 adj ≥ 900」？
+□ 解凍觸發器是否涵蓋 adj 下降、binder async/sync 旗標、top-app 出現？延遲是否 < 100ms？集合為空時是否降低輪詢？
+□ frozen.state、guardian、啟動自檢、disable/remove 偵測、信號處理、看門狗、Boot Guard 是否全部實作且互相不衝突？
+□ 是否只解凍自己凍結的進程？是否尊重系統/OEM 已凍結者？
+□ 是否有持有 wakelock 的 App 被凍結的風險？
+□ 凍結失敗是否回滾並退避？是否有無限重試？
+□ 輪詢迴圈中是否有 spawn 子進程、重複 open/close、整個 `/proc` 掃描？
+□ 統計與 UI 文案是否避免把「凍結」誤稱為「釋放/節省記憶體」？
+□ WebUI：是否有 innerHTML 注入外部資料、外部資源？頁面隱藏是否停止輪詢？清單是否虛擬化？是否有模擬模式？
+□ 前後端欄位、單位、錯誤碼是否與 CONTRACT.md 完全一致？
+□ build.sh 與 CI 是否真能產出可刷入的 zip（目錄結構、權限、SELinux context 正確）？
+
+十一、首次實機驗證與救援手冊（請在最後附上，以 adb / 終端指令為準）
+1. 安裝 zip → 重啟 → 確認 daemon 以「僅監控模擬模式」運行 → 執行 `itombstoned probe --json` 並把輸出貼回給你以校正假設。
+2. 觀察「若啟用會凍結哪些 App」24 小時，依實際情況加入白名單。
+3. 切換到積極模式，先只對 1~2 個測試 App 啟用（提供「僅對選定 App 啟用」的灰度開關）。
+4. 驗證指令（請你提供可直接複製的版本）：查看 `cgroup.events` 的 frozen 欄位、以 `ps -o pid,stat` 等觀察進程狀態、檢查 binder frozen info、檢查通知是否仍能到達、檢查點擊 App 圖示時的喚醒延遲日誌。
+5. 壓力測試：快速在多個 App 間切換、來電、音樂播放中切換、螢幕關閉後收推播、重啟 daemon（`kill -9`）後確認 guardian 全數解凍。
+6. 救援：如何在 adb 中執行 `unfreeze-all --force`、如何建立 `disable` 檔、如何在 recovery 或 KernelSU 安全模式下移除模組。
+====================================================================

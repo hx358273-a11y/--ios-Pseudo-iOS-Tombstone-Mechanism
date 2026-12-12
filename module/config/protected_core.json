@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "core_packages": [
+    "android",
+    "com.android.systemui",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.bluetooth",
+    "com.android.nfc",
+    "com.android.shell",
+    "com.android.providers.settings",
+    "com.android.settings",
+    "com.android.packageinstaller",
+    "com.android.permissioncontroller",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.google.android.vending",
+    "com.android.vending",
+    "com.google.android.webview",
+    "com.android.webview",
+    "com.google.android.trichromelibrary"
+  ],
+  "core_prefixes": ["com.android.", "com.google.android.gms.", "com.google.android.trichromelibrary"],
+  "vendor_prefixes": [
+    "com.xiaomi.", "com.miui.", "com.mi.", "com.oplus.", "com.coloros.",
+    "com.heytap.", "com.vivo.", "com.samsung.", "com.huawei.", "com.hihonor.",
+    "com.transsion.", "com.oneplus."
+  ],
+  "root_eco_packages": [
+    "me.weishu.kernelsu", "me.bmax.apatch", "com.topjohnwu.magisk",
+    "com.rifsxd.ksunext", "moe.shizuku.privileged.api", "org.lsposed.manager"
+  ],
+  "self_packages": ["com.itombstone.pro"],
+  "dynamic_roles": ["ime", "launcher", "dialer", "sms", "contacts", "home"]
+}
