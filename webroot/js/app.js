@@ -53,7 +53,16 @@
   function renderStatus(status) {
     lastStatus = status;
     IT.state.status = status;
-    IT.state.mode = status.daemon.mode;
+    const daemon = status && status.daemon;
+    if (!daemon) {
+      // 後端回應形狀不符時，不要把整頁炸掉：顯示「—」並回報。
+      const modeEl = document.getElementById('sb-mode');
+      if (modeEl) { modeEl.textContent = '—'; modeEl.dataset.mode = ''; }
+      const engineEl = document.getElementById('sb-engine');
+      if (engineEl) engineEl.textContent = t('common.failed', { msg: 'status' });
+      return;
+    }
+    IT.state.mode = daemon.mode;
     const modeText = t('mode.' + (status.daemon.mode === 'monitor_only' ? 'monitor' : status.daemon.mode));
     const modeEl = document.getElementById('sb-mode');
     modeEl.textContent = modeText;
@@ -98,6 +107,14 @@
     try {
       await loadPageData();
     } catch (e) {
+      // 單頁失敗不應讓整個 WebUI 變空白：在該頁顯示原因。
+      const page = document.querySelector('.page:not([hidden])');
+      if (page && !page.querySelector('.page-error')) {
+        const box = document.createElement('p');
+        box.className = 'banner error page-error';
+        box.textContent = t('common.failed', { msg: e.message });
+        page.appendChild(box);
+      }
       IT.core.toast(t('common.failed', { msg: e.message }), true);
     } finally {
       busy = false;

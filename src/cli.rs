@@ -471,6 +471,41 @@ pub fn render(response: &Value, pretty: bool) -> String {
     }
 }
 
+/// 把「可能被包了兩層」的回應還原成真正的 `data`。
+///
+/// 背景（實機回報）：`main.rs` 的 `ipc_call` 曾把 daemon 回傳的完整 envelope
+/// 當成 `data` 再包一層，前端看到 `{"data":{"data":{...}}}`，於是
+/// `status.daemon` 是 `undefined`，WebUI 直接拋 `Cannot read properties of
+/// undefined (reading 'mode')`。
+///
+/// 這裡做的是**容錯**：不論回傳的是 envelope 還是裸資料，都回傳內層 `data`；
+/// 而 `ok:false` 會轉成 `AppError`（讓 CLI 的 exit code 正確，而不是永遠 0）。
+pub fn unwrap_envelope(value: Value) -> std::result::Result<Value, AppError> {
+    let flag = value.get("ok").and_then(Value::as_bool);
+    match flag {
+        Some(false) => {
+            let error = value.get("error").cloned().unwrap_or_else(|| json!({}));
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .and_then(ErrorCode::from_str)
+                .unwrap_or(ErrorCode::EInternal);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("daemon 回報錯誤")
+                .to_string();
+            let mut err = AppError::new(code, message);
+            if let Some(detail) = error.get("detail") {
+                err = err.with_detail("detail", detail.clone());
+            }
+            Err(err)
+        }
+        Some(true) => Ok(value.get("data").cloned().unwrap_or(Value::Null)),
+        None => Ok(value),
+    }
+}
+
 /// 離線 `version` 回應（對齊契約 §10.5.10）。
 pub fn offline_version() -> Value {
     json!({
@@ -926,6 +961,30 @@ mod tests {
         assert!(render(&value, true).contains('\n'));
         // 兩種都必須是合法 JSON。
         assert!(serde_json::from_str::<Value>(&render(&value, true)).is_ok());
+    }
+
+    #[test]
+    fn unwrap_envelope_handles_nesting_and_errors() {
+        let good = json!({"ok": true, "schema_version": 2, "data": {"a": 1}});
+        assert_eq!(unwrap_envelope(good).expect("ok"), json!({"a": 1}));
+
+        let nested = json!({
+            "ok": true,
+            "data": {"ok": true, "data": {"daemon": {"mode": "monitor_only"}}}
+        });
+        let inner = unwrap_envelope(nested).expect("nested");
+        assert_eq!(inner["data"]["daemon"]["mode"], json!("monitor_only"));
+
+        let plain = json!({"daemon": {"mode": "paused"}});
+        assert_eq!(unwrap_envelope(plain.clone()).expect("plain"), plain);
+
+        let bad = json!({
+            "ok": false,
+            "error": {"code": "E_NOT_FROZEN", "message": "不在凍結清單", "detail": {"package": "x"}}
+        });
+        let err = unwrap_envelope(bad).expect_err("應失敗");
+        assert_eq!(err.code, ErrorCode::ENotFrozen);
+        assert_eq!(err.message, "不在凍結清單");
     }
 
     #[test]

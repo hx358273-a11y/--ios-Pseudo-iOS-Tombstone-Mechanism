@@ -142,6 +142,16 @@
   }
 
   async function refresh() {
+    try {
+      return await load();
+    } catch (e) {
+      const box = document.getElementById('wl-custom');
+      if (box) { box.textContent = ''; box.appendChild(el('p', 'empty', IT.core.t('common.failed', { msg: e.message }))); }
+      throw e;
+    }
+  }
+
+  async function load() {
     const [data, apps] = await Promise.all([
       call(['list-whitelist']),
       call(['list-apps'])

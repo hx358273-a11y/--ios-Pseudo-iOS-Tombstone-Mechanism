@@ -216,6 +216,8 @@ pub struct Daemon {
     pub started_ms: u64,
     /// 安全模式原因（`Some` 時強制 `monitor_only`，契約 §8.4）。
     pub safe_mode: Option<crate::state::SafeModeReason>,
+    /// guardian 是否真的活著（由 `main.rs` 依 spawn 結果設定）。
+    pub guardian_alive: bool,
 }
 
 impl Daemon {
@@ -251,6 +253,7 @@ impl Daemon {
             events: std::collections::VecDeque::with_capacity(500),
             started_ms: 0,
             safe_mode: None,
+            guardian_alive: true,
         }
     }
 

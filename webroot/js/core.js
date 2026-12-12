@@ -167,7 +167,14 @@
 
   /** 呼叫後端並在失敗時丟出可顯示的錯誤。 */
   async function call(argv, options) {
-    const res = await execCmd(argv, options);
+    let res = await execCmd(argv, options);
+    // 容錯：舊版 CLI 可能把 envelope 再包一層（{"data":{"data":{...}}}），
+    // 實機上就是這個形狀讓 status.daemon 變成 undefined。這裡最多拆三層。
+    let guard = 0;
+    while (res && res.ok === true && res.data && res.data.ok === true && guard < 3) {
+      res = res.data;
+      guard += 1;
+    }
     if (!res || res.ok !== true) {
       const err = (res && res.error) || { code: 'E_UNKNOWN', message: '未知錯誤' };
       const e = new Error(err.message || err.code);
@@ -175,7 +182,7 @@
       e.detail = err.detail;
       throw e;
     }
-    return res.data;
+    return res.data === undefined ? res : res.data;
   }
 
   /* ------------------------------------------------------------ 顯示層 --- */

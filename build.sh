@@ -40,13 +40,36 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
 fi
 
 # musl 需要可用的連結器：優先 rust-lld（rustup 自帶），其次交叉 gcc，最後提示 zigbuild。
-RUST_LLD="$(find "$(rustc --print sysroot)" -name rust-lld 2>/dev/null | head -n 1)"
+# rust-lld 的位置隨工具鏈而異（不同 host／channel／安裝方式都可能不同），
+# 因此不寫死單一路徑：先找常見位置，再往 sysroot 全域搜尋。
+find_rust_lld() {
+  if [ -n "${RUST_LLD:-}" ] && [ -x "$RUST_LLD" ]; then
+    printf '%s' "$RUST_LLD"; return 0
+  fi
+  if command -v rust-lld >/dev/null 2>&1; then
+    command -v rust-lld; return 0
+  fi
+  local sysroot candidate
+  sysroot="$(rustc --print sysroot 2>/dev/null)"
+  for candidate in \
+    "$sysroot/lib/rustlib/$(rustc -vV | awk "/host:/ {print $2}")/bin/rust-lld" \
+    "$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
+    "$sysroot/lib/rustlib/$(uname -m)-unknown-linux-gnu/bin/rust-lld"; do
+    if [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  done
+  # 最後手段：在 sysroot 內搜尋（不同 channel 的目錄名不一樣）
+  candidate="$(find "$sysroot/lib/rustlib" -type f -name rust-lld 2>/dev/null | head -n1)"
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+  return 1
+}
+
+RUST_LLD="$(find_rust_lld || true)"
 BUILD_ARGS=()
 case "$TARGET" in
   *musl*)
-    if [ -x "$RUST_LLD" ]; then
+    if [ -n "$RUST_LLD" ] && [ -x "$RUST_LLD" ]; then
       export RUSTFLAGS="${RUSTFLAGS:-} -C linker=$RUST_LLD"
-      echo "==> 使用 rust-lld 作為連結器"
+      echo "==> 使用 rust-lld（$RUST_LLD）"
     elif command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
       export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
       echo "==> 使用 aarch64-linux-musl-gcc"

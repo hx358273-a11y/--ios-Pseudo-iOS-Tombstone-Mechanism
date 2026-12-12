@@ -102,7 +102,7 @@ impl Daemon {
                 "safe_mode_reason": self.safe_mode.map(|reason| reason.as_str()),
                 "boot_guard_count": 0,
                 "watchdog_ok": true,
-                "guardian_alive": true,
+                "guardian_alive": self.guardian_alive,
                 "config_error": Value::Null,
             },
             "engine": {

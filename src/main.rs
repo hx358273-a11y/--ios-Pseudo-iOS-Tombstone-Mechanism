@@ -53,7 +53,7 @@ use crate::rootmgr::RootState;
 use crate::scan::{RealProcFs, ScanConfig};
 use crate::state::{BootGuard, SafeModeMarker, SafeModeReason, StateStore};
 use crate::util::shell::RealShell;
-use crate::util::{fs, Clock, FixedClock};
+use crate::util::{fs, Clock, SystemClock};
 
 /// `SIGTERM`／`SIGINT` → 主迴圈優雅結束。
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -175,8 +175,11 @@ fn ipc_call(request: &ipc::Request) -> Result<serde_json::Value, AppError> {
     ipc::write_frame(&mut stream, &payload)?;
     let frame = ipc::read_frame(&mut stream, ipc::MAX_FRAME_BYTES)?
         .ok_or_else(|| AppError::new(ErrorCode::EIpcTimeout, "daemon 未回應"))?;
-    serde_json::from_slice(&frame)
-        .map_err(|err| AppError::new(ErrorCode::EJsonParse, format!("回應解析失敗：{err}")))
+    let value: serde_json::Value = serde_json::from_slice(&frame)
+        .map_err(|err| AppError::new(ErrorCode::EJsonParse, format!("回應解析失敗：{err}")))?;
+    // daemon 回的是完整 envelope；這裡拆一層再交給 run_cli 統一包裝，
+    // 否則會出現 `{"data":{"data":{...}}}`（實機 bug）。
+    cli::unwrap_envelope(value)
 }
 
 // ---------------------------------------------------------------- daemon ---
@@ -276,21 +279,49 @@ fn run_daemon() -> i32 {
         ),
     );
 
-    let binder = Binder::open_default().ok().map(Arc::new);
+    // 引擎判定以「實際能力」為準，而不是只看 probe 的建議值：
+    // 實機曾出現 probe 判 none、但 binder 與 cgroup 其實都可用。
+    let (binder, binder_error) = match Binder::open_default() {
+        Ok(binder) => (Some(Arc::new(binder)), None),
+        Err(err) => (None, Some(err.message)),
+    };
     let cgroup = Arc::new(CgroupV2::android());
+    let cgroup_check = cgroup_freeze_capability(cgroup.root());
+    let mut engine_problems: Vec<String> = Vec::new();
+    if let Some(err) = &binder_error {
+        engine_problems.push(format!("binder：{err}"));
+    }
+    if let Err(err) = &cgroup_check {
+        engine_problems.push(format!("cgroup：{err}"));
+    }
+    if !report.verdict.engine_recommended.is_freezer() && engine_problems.is_empty() {
+        engine_problems.push(format!(
+            "probe 建議 {}（保守看待）",
+            report.verdict.engine_recommended.as_str()
+        ));
+    }
+    let engine_usable = binder.is_some() && cgroup_check.is_ok();
     let opts = FreezeOpts {
         binder_timeout_ms: settings.freezer.binder_timeout_ms,
         verify_timeout_ms: u64::from(settings.freezer.verify_timeout_ms),
         unfreeze_order: settings.freezer.unfreeze_order,
     };
-    let engine: Box<dyn daemon::FreezeOps> = match (&binder, report.verdict.engine_recommended) {
-        (Some(binder), kind) if kind.is_freezer() => Box::new(OwnedCgroupV2BinderEngine::new(
+    let engine: Box<dyn daemon::FreezeOps> = match &binder {
+        Some(binder) if engine_usable => Box::new(OwnedCgroupV2BinderEngine::new(
             binder.clone(),
             cgroup.clone(),
             opts,
         )),
         _ => Box::new(NoopEngine),
     };
+    if engine_usable {
+        log::info("engine", "cgroup_v2_binder 就緒");
+    } else {
+        log::warn(
+            "engine",
+            &format!("引擎不可用：{}", engine_problems.join("；")),
+        );
+    }
 
     let store = StateStore::new(&paths.frozen_state);
     let now = util::now_ms();
@@ -308,7 +339,9 @@ fn run_daemon() -> i32 {
         log::info("state", "上次開機的殘留已失效（boot_id 不符）");
     }
 
-    let clock = Arc::new(FixedClock::new(now));
+    // 必須用真實時鐘：FixedClock 會讓 `now_ms()` 永遠停在啟動時刻，
+    // 寬限期／冷卻／喚醒統計就永遠不會推進（實機 `uptime_ms: 0` 就是這個）。
+    let clock = Arc::new(SystemClock);
     let mut daemon = Daemon::new(DaemonInit {
         settings: settings.clone(),
         whitelist,
@@ -327,6 +360,12 @@ fn run_daemon() -> i32 {
     daemon.set_paths(paths.clone());
     daemon.started_ms = now;
     daemon.probe = Some(report);
+    if !engine_usable {
+        daemon.push_issue(crate::model::Issue::warn(
+            crate::model::IssueCode::EngineUnavailable,
+            format!("凍結引擎不可用：{}", engine_problems.join("；")),
+        ));
+    }
 
     // 安全模式判定（契約 §8.4）：標記 → boot guard → 設定損壞 → 引擎不可用。
     if let Some(reason) = marker.read() {
@@ -373,8 +412,12 @@ fn run_daemon() -> i32 {
         }
     };
 
+    let guardian_alive = guardian.is_some();
     // IPC 執行緒。
     let shared = Arc::new(Mutex::new(daemon));
+    if let Ok(mut guard) = shared.lock() {
+        guard.guardian_alive = guardian_alive;
+    }
     let listener = match ipc::bind(&paths.sock) {
         Ok(listener) => listener,
         Err(err) => {
@@ -604,6 +647,41 @@ fn current_index(shared: &Arc<Mutex<Daemon>>) -> pkg::PkgIndex {
 }
 
 // --------------------------------------------------------------- helpers ---
+
+/// 檢查 cgroup v2 freezer 是否真的可用（回傳一個存在的 `cgroup.freeze` 路徑）。
+///
+/// daemon 可能被 `setsid` 拉出 session，自己的 pid 目錄不一定存在；
+/// 因此先看自己的，再掃描任一 `uid_*/pid_*/cgroup.freeze`。
+fn cgroup_freeze_capability(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let own = root
+        .join(format!("uid_{}", std::process::id() % 100_000))
+        .join(format!("pid_{}", std::process::id()))
+        .join("cgroup.freeze");
+    if own.exists() {
+        return Ok(own);
+    }
+    let entries =
+        std::fs::read_dir(root).map_err(|err| format!("無法讀取 {}：{err}", root.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("uid_") {
+            continue;
+        }
+        if let Ok(pids) = std::fs::read_dir(entry.path()) {
+            for pid in pids.flatten() {
+                let freeze = pid.path().join("cgroup.freeze");
+                if freeze.exists() {
+                    return Ok(freeze);
+                }
+            }
+        }
+    }
+    let top = root.join("cgroup.freeze");
+    if top.exists() {
+        return Ok(top);
+    }
+    Err(format!("{} 底下找不到任何 cgroup.freeze", root.display()))
+}
 
 fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, AppError> {
     let file = std::fs::OpenOptions::new()

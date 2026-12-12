@@ -227,9 +227,22 @@
   }
 
   async function load() {
-    const data = await call(['get-config']);
-    applySettings(data.settings || {});
-    await loadAbout();
+    try {
+      const data = await call(['get-config']);
+      applySettings(data.settings || {});
+      await loadAbout();
+    } catch (e) {
+      const card = document.getElementById('about-card');
+      if (card) {
+        let box = card.querySelector('.load-error');
+        if (!box) {
+          box = el('p', 'banner error load-error', '');
+          card.appendChild(box);
+        }
+        box.textContent = IT.core.t('common.failed', { msg: e.message });
+      }
+      throw e;
+    }
   }
 
   IT.views = IT.views || {};
