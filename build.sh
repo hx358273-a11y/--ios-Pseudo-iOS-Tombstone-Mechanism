@@ -40,7 +40,7 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
 fi
 
 # musl 需要可用的連結器：優先 rust-lld（rustup 自帶），其次交叉 gcc，最後提示 zigbuild。
-RUST_LLD="$(rustc --print sysroot 2>/dev/null)/lib/rustlib/$(rustc -vV | awk "/host:/ {print $2}")/bin/rust-lld"
+RUST_LLD="$(find "$(rustc --print sysroot)" -name rust-lld 2>/dev/null | head -n 1)"
 BUILD_ARGS=()
 case "$TARGET" in
   *musl*)
