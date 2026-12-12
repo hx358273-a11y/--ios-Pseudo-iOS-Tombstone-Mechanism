@@ -1,4 +1,4 @@
-# RootGuard Pro (Rust Edition) 🛡️
+# iTombstone Pro (Rust Edition) ❄️
 
 [English](README.md) | **繁體中文** | [简体中文](README_zh-CN.md)
 
@@ -7,92 +7,79 @@
 [![Platform](https://shields.io)]()
 [![Root](https://shields.io)]()
 
-一款基於原生 Rust 守護引擎（`rootguardd`）與雙環境離線 WebUI 的通用型 Root 白名單即時監控與防提權守護模組。專為在使用者自己的裝置上，即時偵測並處置「未經管理器授權、卻透過系統漏洞取得 Root 權限的第三方應用程式」而設計。
+一款基於原生 Rust 守護引擎（`itombstoned`）與離線「液態玻璃 (Liquid Glass)」WebUI 的偽-iOS 內核級墓碑後台管理模組。透過 Linux `cgroup v2 freezer` 與 `BINDER_FREEZE` 雙引擎機制凍結閒置的第三方應用程式，在保留後台狀態、實現點開秒速恢復的同時，徹底消除背景 CPU 喚醒與耗電，並以最高等級防護確保系統服務絕對不被誤凍。
 
 ---
 
 ## ✨ 核心架構與特色
 
-* **零 Shell 輪詢原生引擎 (`rootguardd`)**：
-  * 常態掃描直接透過 Rust 讀取 `/proc` 與 `/data/system/packages.list`，**嚴禁派生任何外部指令**（不呼叫 `pm`、`dumpsys`、`grep` 等），大幅降低 CPU 喚醒與耗電。
-  * 採用 Linux `inotify` + `poll` 事件驅動喚醒（監聽父目錄以應對原子覆寫），告別高耗電的傳統死循環輪詢。
-* **失敗即放行（Fail-Open）安全哲學**：
-  * **預設 `monitor` 觀察模式**：安裝後預設僅記錄不處置，待您在 WebUI 確認白名單與運作正常後再手動切換模式。
-  * **嚴格防誤殺機制**：任一管理器白名單讀取/解析失敗、逾時、進程歸屬不明（`unattributed`），或開機未滿 60 秒內，一律只記日誌、絕不凍結或擊殺任何程式。
-  * **多重豁免保護**：內建 Android 核心系統進程、Root 管理器本身，以及共用 UID（`sharedUserId`）應用的防誤傷保護。
-* **TOCTOU 競態條件防禦（整組凍結 + 二次核對）**：
-  * 發現非白名單應用持有 Root 時，先對同屬該 `uid_N` cgroup 的整個進程組發送 `SIGSTOP` 凍結，強制重載所有白名單並等待寬限期後二次確認；全流程配備 RAII 自動 `SIGCONT` 解凍保險，杜絕死鎖。
-* **五步連環處置機制**（僅在 `isolate` 或 `uninstall` 模式下觸發）：
-  1. 寫入結構化日誌（`killed.log`，超 1MB 自動輪替）並原子更新攔截統計（`stats.json`）。
-  2. 對整個進程組發送 `SIGKILL` 並執行 `am force-stop`。
-  3. 剝奪設備管理員權限（`device_policy`）。
-  4. 剝奪無障礙服務（`enabled_accessibility_services`）與懸浮窗權限（`SYSTEM_ALERT_WINDOW`）。
-  5. 執行最終隔離（`pm disable-user` 並記入 `isolated.list`）或徹底卸載（`pm uninstall`）。
-* **雙環境離線 WebUI 與內建安全 HTTP 伺服器**：
-  * **KernelSU / SukiSU / APatch**：透過管理器內建 `ksu.exec` 橋接直接通訊，完全無需開啟網路埠。
-  * **Magisk**：按需啟動內建 Rust 微型 HTTP 伺服器（僅綁定 `127.0.0.1` 隨機高埠），採用一次性 32 字元 Hex Token（經由 URL `#token=` 傳遞）、`Host`/`Origin` 嚴格校驗與閒置 10 分鐘自動關閉機制。
+* **真·內核級雙引擎墓碑 (`cgroup` + `BINDER_FREEZE`)**：
+  * 嚴格遵循 `BINDER_FREEZE` ioctl 搭配 `cgroup v2` / `cgroup v1` freezer 順序，徹底杜絕單純凍結進程導致的同步 Binder 交易阻塞或 `system_server` 卡死（ANR）。
+  * 凍結後背景 CPU 佔用歸零，且無需殺掉進程，再次切換回 App 時免重新冷啟動、毫秒級無縫恢復畫面。
+* **七重安全過濾器與系統應用零容忍原則**：
+  * **系統應用硬性免疫**：嚴格過濾所有 `app_id < 10000` 系統進程、系統分區路徑（`/system`、`/vendor`、`/product`、`/odm`、`/apex`）、共用 UID（`sharedUserId`）套件、GMS/FCM 推播核心、輸入法、系統桌面、WebView 與各類 Root 管理器，**絕不凍結任何系統應用**。
+  * **Root 管理器白名單自動繼承**：自動偵測並同步 KernelSU、KernelSU-Next、SukiSU Ultra、APatch 與 Magisk 已授權 Root 的應用納入預設白名單（解析異常時採 `fail-closed` 保守放行，防止誤凍 Root 工具）。
+  * **智能活動行為豁免**：自動識別並延後凍結正在播放音訊、通話中、持有喚醒鎖（WakeLock）、顯示懸浮窗/畫中畫，或執行進行中前景服務/VPN 的應用程式。
+* **毫秒級極速喚醒觸發器（`< 100ms`）**：
+  * 透過常駐檔案描述符與 `timerfd` 低開銷監控凍結集合（集合為空時自動降為低功耗待機）。
+  * 當偵測到目標 App 的 `oom_score_adj` 降至 `900` 以下、進入 `top-app` 群組，或收到非同步/同步 Binder 呼叫時，於毫秒內搶先解凍（支援收到通知時短暫喚醒數秒接收訊息後再自動凍結）。
+* **多層防死鎖與崩潰自癒保險**：
+  * **Guardian 守護子進程**：啟動時 fork 出極簡 `--guardian` 子進程並以匿名管道相連；無論主進程因任何原因（包含 `SIGKILL` 強殺）終止，Guardian 都會在瞬間自動解凍所有已凍結進程。
+  * **開機守衛與完整還原**：具備 `frozen.state` 原子持久化、連續重啟保護（Boot Guard）、模組停用/移除即時偵測，以及獨立緊急解凍指令 `unfreeze-all --force`。
+* **零依賴離線液態玻璃 WebUI**：
+  * 純原生 HTML5 / CSS3 / Vanilla JS 打造，支援即時狀態儀表板、模擬模式預覽、白名單一鍵管理、事件時間軸與繁體中文 / 簡體中文 / English 三語切換。
 
 ---
 
 ## 📱 相容性矩陣
 
-| Root 管理器 | 白名單來源 | WebUI 開啟方式 | 快捷動作 (`action.sh`) |
+| Root 管理器 | 白名單同步來源 | WebUI 開啟方式 | 預設凍結引擎 |
 | :--- | :--- | :--- | :--- |
-| **KernelSU / SukiSU** | `ksud` CLI / `.allowlist` | 管理器內建 WebUI 按鈕 | 支援 |
-| **APatch** | `/data/adb/ap/package_config` | 管理器內建 WebUI 按鈕 | 支援 |
-| **Magisk (v28+)** | `magisk --sqlite` | 點擊 Action 自動喚起瀏覽器 | 支援 |
-| **Magisk (< v28)** | `magisk --sqlite` | 搭配 KSU WebUI 獨立版或 CLI | 原生不支援 Action |
+| **KernelSU / KernelSU-Next** | `ksud` / `.allowlist` | 管理器內建 WebUI 按鈕 | `cgroup v2` + `Binder` |
+| **SukiSU Ultra** | `ksud` / `.allowlist` | 管理器內建 WebUI 按鈕 | `cgroup v2` + `Binder` |
+| **APatch** | `package_config` | 管理器內建 WebUI 按鈕 | `cgroup v2` + `Binder` |
+| **Magisk** | `magisk --sqlite` | 搭配 KsuWebUI 獨立版或 CLI | `cgroup v2` + `Binder` |
 
-* **支援架構**：`arm64-v8a`（`aarch64-linux-android`）
+* **支援架構**：`arm64-v8a`（`aarch64-unknown-linux-musl` 靜態連結執行檔）
+* **支援系統**：Android 12 ~ 16（支援 HyperOS、ColorOS、類原生 AOSP 等系統）
 
 ---
 
 ## 🚀 安裝與使用步驟
 
-1. 前往 [Releases](../../releases) 頁面下載最新版本的 `RootGuard_Pro_v2.0_Rust.zip`。
-2. 開啟 **KernelSU**、**APatch** 或 **Magisk**，從本機刷入壓縮檔後**重新啟動裝置**。
-3. 開機後請等待約 **60 秒**（系統啟動初期守護進程會保持在安全緩衝狀態，不執行處置）。
+1. 前往 [Releases](../../releases) 頁面下載最新版本的 `iTombstone_Pro_v2.0_Rust.zip`。
+2. 開啟 **KernelSU**、**SukiSU Ultra**、**APatch** 或 **Magisk**，從本機刷入壓縮包後**重新啟動裝置**。
+3. 開機後請等待約 **20 秒**，讓守護進程（`itombstoned`）完成內核能力探測與初始化。
 4. **開啟控制台**：
-   * **KernelSU / SukiSU / APatch**：在模組列表中點擊 **WebUI** 按鈕。
-   * **Magisk**：點擊模組旁的 **動作 (Action)** 按鈕，系統將自動啟動本機安全伺服器並跳轉瀏覽器。
-5. 先在預設的 **`monitor`（僅觀察）** 模式下檢查「合併白名單」是否正確識別您已授權的 Root 應用，確認無誤後再依需求切換至 `isolate`（隔離）或 `uninstall`（卸載）模式。
+   * 在 Root 管理器的模組列表中點擊 **WebUI** 按鈕（或使用 KsuWebUI 獨立版開啟）。
+5. **先於「僅監控模擬模式」下確認白名單**：
+   * 首次安裝後預設為 **`monitor_only`（僅監控模擬模式）**，不會實際凍結任何應用。請先檢視「若啟用將會凍結的應用清單」，將需要即時接收推播的通訊軟體（如 LINE、WhatsApp、微信、Telegram 等）加入自訂白名單後，再手動切換為 **`active`（積極墓碑模式）**。
 
 ---
 
 ## ⚠️ 已知限制（誠實聲明）
 
-* **短生命週期進程**：常態 `/proc` 掃描（預設間隔 `3` 秒）可能漏掉執行時間短於掃描間隔的瞬時 Root 進程。
-* **事後偵測機制**：本模組運作於使用者空間（Userspace），屬於提權發生後的即時偵測與處置，無法在核心層級漏洞觸發前預先阻斷。
-* **歸屬不明進程**：部分 Root 方案（例如 Magisk `su` 衍生出的子進程其 cgroup 歸屬於 `magiskd` 而非呼叫端 App）無法精準追溯原始第三方應用 UID；依循 **Fail-Open** 原則，此類情況僅記錄為 `unattributed` 而不予終止。
-* **上游格式變動**：各 Root 管理器未來改版可能調整資料庫或白名單格式，若解析失敗將自動退回僅記錄模式以確保系統穩定。
+* **記憶體佔用特性**：墓碑機制是凍結進程的 CPU 調度（實現背景 `0%` CPU 耗電）並將狀態保留在記憶體中以達成秒開，不會像「強制停止」那樣釋放實體 RAM。
+* **非 FCM 長連線推播**：依賴自建長連線而非 Google FCM 推播的通訊軟體，在凍結期間將無法即時收到新訊息，請務必將此類應用加入白名單。
+* **內核介面需求**：真·內核墓碑引擎需要內核支援 `cgroup freezer` 與 `BINDER_FREEZE` ioctl（Android 12+ GKI 內核預設具備）。若裝置內核不支援，模組將安全降級為僅監控模式或框架輔助模式。
 
 ---
 
-## 🛠️ 設定檔與 CLI 除錯指令
+## 🛠️ CLI 與診斷指令
 
-設定檔位於 `/data/adb/rootguard/config.conf`（支援 WebUI 與指令熱重載）：
-
-```ini
-enabled=1
-mode=monitor          # monitor (僅觀察) | isolate (停用隔離) | uninstall (徹底卸載)
-scan_interval=3       # 掃描間隔秒數 (1 - 60)
-grace_ms=1500         # TOCTOU 凍結寬限期毫秒 (500 - 10000)
-extra_exempt=         # 額外豁免套件名（以半形逗號分隔）
-```
-
-亦可透過 Root 終端機直接操作守護進程（輸出為標準單行 JSON）：
+亦可透過 Root 終端機直接查詢硬體探測報告或執行緊急解凍（輸出皆為標準 JSON 格式）：
 
 ```bash
-/data/adb/modules/rootguard_pro/bin/rootguardd --cli status
-/data/adb/modules/rootguard_pro/bin/rootguardd --cli scan
-/data/adb/modules/rootguard_pro/bin/rootguardd --cli whitelist
-/data/adb/modules/rootguard_pro/bin/rootguardd --cli http-start
+/data/adb/modules/itombstone_pro/bin/itombstoned status
+/data/adb/modules/itombstone_pro/bin/itombstoned probe --json
+/data/adb/modules/itombstone_pro/bin/itombstoned list-apps --filter frozen
+/data/adb/modules/itombstone_pro/bin/itombstoned unfreeze-all --force
 ```
 
 ---
 
 ## 📄 免責聲明與開源授權
 
-本專案僅供資安研究與個人裝置防護使用。修改系統策略與停用/卸載應用程式具有一定風險，使用前請做好資料備份，開發者不對任何裝置異常負責。
+本專案僅供進階玩家與系統調度研究使用。凍結背景應用程式可能導致部分非白名單應用推播延遲，使用前請依個人需求配置白名單，開發者不對任何裝置異常負責。
 
 本專案採用 **GNU General Public License v3.0 (GPL-3.0)** 授權條款開源，詳情請參閱 [LICENSE](LICENSE)。
