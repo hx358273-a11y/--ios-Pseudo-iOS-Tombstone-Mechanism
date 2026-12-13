@@ -71,6 +71,10 @@ pub enum ErrorCode {
     EProtected,
     /// 模式切換被拒。
     EModeRejected,
+    /// 匯出日誌失敗（建立目錄或寫檔）。
+    EExportFailed,
+    /// 匯出目錄不合法（相對路徑、含 `..`、或不在允許位置）。
+    EExportDirInvalid,
     /// 未完成 SIGSTOP 風險確認。
     ESigstopNeedAck,
     /// 設定檔結構或 `schema_version` 錯誤。
@@ -130,6 +134,8 @@ impl ErrorCode {
             ErrorCode::ENotFrozen => "E_NOT_FROZEN",
             ErrorCode::EProtected => "E_PROTECTED",
             ErrorCode::EModeRejected => "E_MODE_REJECTED",
+            ErrorCode::EExportFailed => "E_EXPORT_FAILED",
+            ErrorCode::EExportDirInvalid => "E_EXPORT_DIR_INVALID",
             ErrorCode::ESigstopNeedAck => "E_SIGSTOP_NEED_ACK",
             ErrorCode::EConfigInvalid => "E_CONFIG_INVALID",
             ErrorCode::EConfigUnknownKey => "E_CONFIG_UNKNOWN_KEY",
@@ -157,7 +163,9 @@ impl ErrorCode {
             | ErrorCode::EJsonParse
             | ErrorCode::EConfigInvalid
             | ErrorCode::EConfigUnknownKey
-            | ErrorCode::EConfigRange => 2,
+            | ErrorCode::EConfigRange
+            | ErrorCode::EExportDirInvalid => 2,
+            ErrorCode::EExportFailed => 5,
             ErrorCode::EDaemonDown => 3,
             ErrorCode::EPlatformUnsupported | ErrorCode::EEngineUnavailable => 4,
             _ => 5,
@@ -196,6 +204,8 @@ impl ErrorCode {
         ErrorCode::ENotFrozen,
         ErrorCode::EProtected,
         ErrorCode::EModeRejected,
+        ErrorCode::EExportFailed,
+        ErrorCode::EExportDirInvalid,
         ErrorCode::ESigstopNeedAck,
         ErrorCode::EConfigInvalid,
         ErrorCode::EConfigUnknownKey,

@@ -22,14 +22,88 @@
       page.hidden = false;
       page.setAttribute('aria-hidden', String(!active));
     }
-    const pill = document.getElementById('pill');
-    pill.style.left = 'calc(' + (100 / 3 * current) + '% + 4px)';
+    movePill(current, true);
     for (const tab of document.querySelectorAll('#nav .tab')) {
       const on = tab.dataset.page === pages[current];
       tab.classList.toggle('active', on);
       tab.setAttribute('aria-selected', String(on));
     }
     if (!silent) refresh(true);
+  }
+
+  /* 膠囊位置：用像素（才能在拖曳時連續移動），left = 4 + index * 段寬。 */
+  function movePill(index, animate) {
+    const nav = document.getElementById('nav');
+    const pill = document.getElementById('pill');
+    if (!nav || !pill) return;
+    const seg = nav.clientWidth / 3;
+    pill.style.transition = animate ? '' : 'none';
+    pill.style.left = (4 + index * seg) + 'px';
+    if (!animate) {
+      // 下一幀還原 transition，避免之後的動畫被永久關掉。
+      requestAnimationFrame(() => { pill.style.transition = ''; });
+    }
+  }
+
+  /* 膠囊拖曳：按住左右拖，放手後吸附到最近的頁面。 */
+  function bindPillDrag() {
+    const nav = document.getElementById('nav');
+    const pill = document.getElementById('pill');
+    if (!nav || !pill) return;
+    let drag = null;
+    let suppressClickUntil = 0;
+
+    nav.addEventListener('pointerdown', (ev) => {
+      const rect = nav.getBoundingClientRect();
+      const seg = rect.width / 3;
+      drag = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        seg,
+        base: current * seg,
+        width: rect.width,
+        moved: false,
+        x: 4 + current * seg
+      };
+      pill.style.transition = 'none';
+      if (nav.setPointerCapture) {
+        try { nav.setPointerCapture(ev.pointerId); } catch (e) { /* 舊 WebView */ }
+      }
+    });
+
+    nav.addEventListener('pointermove', (ev) => {
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      const dx = ev.clientX - drag.startX;
+      const minX = 4;
+      const maxX = 4 + drag.width - drag.seg;
+      drag.x = Math.max(minX, Math.min(maxX, 4 + drag.base + dx));
+      if (Math.abs(dx) > 6) drag.moved = true;
+      pill.style.left = drag.x + 'px';
+    });
+
+    const finish = (ev) => {
+      if (!drag) return;
+      const moved = drag.moved;
+      const index = Math.max(0, Math.min(2, Math.round((drag.x - 4) / drag.seg)));
+      drag = null;
+      if (moved) suppressClickUntil = Date.now() + 300;
+      if (index !== current) goPage(index);
+      else movePill(current, true);
+      if (ev && ev.pointerId !== undefined && nav.releasePointerCapture) {
+        try { nav.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      }
+    };
+    nav.addEventListener('pointerup', finish);
+    nav.addEventListener('pointercancel', finish);
+
+    // 拖曳後放開會補一個 click，要吞掉，否則會多切一次頁。
+    nav.addEventListener('click', (ev) => {
+      if (Date.now() < suppressClickUntil) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        suppressClickUntil = 0;
+      }
+    }, true);
   }
 
   /* ---------------------------------------------------------- 狀態列 --- */
@@ -213,6 +287,8 @@
 
     IT.views.settings.bind();
     bindNav();
+    bindPillDrag();
+    window.addEventListener('resize', () => movePill(current, false));
     goPage(0, true);
     await refresh(true);
     document.body.classList.remove('booting');

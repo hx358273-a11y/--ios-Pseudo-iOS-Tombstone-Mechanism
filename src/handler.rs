@@ -45,6 +45,7 @@ impl Daemon {
             "unfreeze" => self.unfreeze_json(request),
             "unfreeze_all" => self.unfreeze_all_json(request),
             "reset_failures" => self.reset_failures_json(request),
+            "export_logs" => self.export_logs_json(request),
             other => Err(AppError::new(
                 ErrorCode::EUsage,
                 format!("未知的指令：{other}"),
@@ -653,6 +654,107 @@ impl Daemon {
         }))
     }
 
+    // -------------------------------------------------------------- export --
+
+    /// 把事件、統計、凍結清單、設定與日誌檔尾端寫成一個文字檔到指定目錄。
+    ///
+    /// 安全性：路徑必須是絕對路徑、不得含 `..`，且只允許
+    /// `/sdcard`、`/storage/emulated`、`/data/media/0`、`/data/local/tmp`
+    /// 底下，或模組自己的目錄（測試與除錯用）。
+    fn export_logs_json(&mut self, request: &Request) -> Result<Value> {
+        let raw = request
+            .arg_str("dir")
+            .ok_or_else(|| AppError::new(ErrorCode::EUsage, "缺少 dir 參數"))?;
+        let dir = sanitize_export_dir(raw, &self.paths.logs_dir)?;
+        if request.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "dir": dir.to_string_lossy(),
+                "planned_actions": [{ "action": "export_logs", "dir": dir.to_string_lossy(), "would_execute": true }],
+            }));
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| AppError::io(ErrorCode::EExportFailed, "create_dir", &dir, &err))?;
+        let stamp = self.now();
+        let file = dir.join(format!("itombstone-logs-{stamp}.txt"));
+        let mut body = String::new();
+        body.push_str(&format!(
+            "iTombstone Pro {} 日誌匯出\n時間（epoch ms）：{stamp}\n模式：{}\n引擎：{}\n安全模式：{}\n\n",
+            env!("CARGO_PKG_VERSION"),
+            self.mode.as_str(),
+            self.engine.kind().as_str(),
+            self.safe_mode.map(|r| r.as_str()).unwrap_or("none"),
+        ));
+        body.push_str("=== 事件（舊→新）===\n");
+        for event in &self.events {
+            body.push_str(&format!(
+                "{} | {:?} | {:?} | {} | {}\n",
+                event.ts_ms,
+                event.level,
+                event.action,
+                event.package.as_deref().unwrap_or("-"),
+                event.reason.as_deref().unwrap_or("-")
+            ));
+        }
+        body.push_str("\n=== 凍結清單 ===\n");
+        for entry in &self.frozen.entries {
+            body.push_str(&format!(
+                "{} uid={} pids={:?} since={} rss_kb={} engine={:?}\n",
+                entry.package,
+                entry.uid,
+                entry.pids(),
+                entry.frozen_ts_ms,
+                entry.rss_kb,
+                entry.engine
+            ));
+        }
+        body.push_str("\n=== 統計 ===\n");
+        body.push_str(&format!(
+            "freeze={} unfreeze={} fail={} wake={} est_cpu_ms={}\n",
+            self.stats.totals.freeze_count,
+            self.stats.totals.unfreeze_count,
+            self.stats.totals.freeze_fail_count,
+            self.stats.totals.wake_count,
+            self.stats.cpu_estimate.est_saved_cpu_ms
+        ));
+        body.push_str("\n=== 設定 ===\n");
+        if let Ok(text) = serde_json::to_string_pretty(&self.settings) {
+            body.push_str(&text);
+            body.push('\n');
+        }
+        if let Ok(log_tail) =
+            crate::util::fs::read_string_capped(&self.paths.log_file, crate::util::fs::MAX_LARGE)
+        {
+            let tail: String = log_tail
+                .chars()
+                .rev()
+                .take(128 * 1024)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            body.push_str("\n=== itombstoned.log（尾端 128KB）===\n");
+            body.push_str(&tail);
+            body.push('\n');
+        }
+        crate::util::fs::atomic_write_str(&file, &body).map_err(|err| {
+            AppError::new(
+                ErrorCode::EExportFailed,
+                format!("寫入 {} 失敗：{}", file.display(), err.message),
+            )
+            .with_detail("dir", json!(dir.to_string_lossy()))
+        })?;
+        let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        Ok(json!({
+            "dry_run": false,
+            "dir": dir.to_string_lossy(),
+            "path": file.to_string_lossy(),
+            "bytes": bytes,
+            "events": self.events.len(),
+            "frozen_apps": self.frozen.entries.len(),
+        }))
+    }
+
     // ------------------------------------------------------------- actions --
 
     fn unfreeze_json(&mut self, request: &Request) -> Result<Value> {
@@ -786,6 +888,43 @@ fn config_io(file: &str, err: AppError) -> AppError {
         format!("寫入 {file} 失敗：{}", err.message),
     )
     .with_detail("file", json!(file))
+}
+
+/// 匯出目錄的白名單與 `..` 檢查。
+fn sanitize_export_dir(raw: &str, module_logs_dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute() {
+        return Err(AppError::new(
+            ErrorCode::EExportDirInvalid,
+            "匯出目錄必須是絕對路徑",
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::new(
+            ErrorCode::EExportDirInvalid,
+            "路徑不可包含 ..",
+        ));
+    }
+    let module_root = module_logs_dir.parent().unwrap_or(module_logs_dir);
+    let allow: [&std::path::Path; 4] = [
+        std::path::Path::new("/sdcard"),
+        std::path::Path::new("/storage/emulated"),
+        std::path::Path::new("/data/media/0"),
+        std::path::Path::new("/data/local/tmp"),
+    ];
+    let under = |base: &std::path::Path| path.starts_with(base);
+    if under(module_root) || allow.iter().any(|base| under(base)) {
+        Ok(path.to_path_buf())
+    } else {
+        Err(AppError::new(
+            ErrorCode::EExportDirInvalid,
+            format!("不允許匯出到 {raw}（只允許 sdcard/Download、/data/local/tmp 或模組目錄）"),
+        )
+        .with_detail("dir", json!(raw)))
+    }
 }
 
 fn require_package(request: &Request) -> Result<String> {
@@ -1199,6 +1338,47 @@ mod tests {
         assert_eq!(jp["total"], json!(1));
         assert_eq!(jp["entries"][0]["package"], json!("jp.naver.line.android"));
         assert_eq!(jp["entries"][0]["is_whitelisted"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_logs_writes_file_and_rejects_bad_dirs() {
+        let (mut daemon, dir) = daemon("export", "", |d| {
+            d.record_event(
+                crate::model::EventLine::new(
+                    crate::model::LogLevel::Info,
+                    crate::model::EventAction::Freeze,
+                    42,
+                )
+                .with_app("com.example.app", 10234)
+                .with_reason("test"),
+            );
+        });
+        let out = dir.join("exports");
+        let value = daemon
+            .handle(&request(
+                "export_logs",
+                json!({"dir": out.to_string_lossy()}),
+            ))
+            .expect("匯出");
+        let path = std::path::PathBuf::from(value["path"].as_str().expect("path"));
+        assert!(path.exists(), "檔案必須存在");
+        let text = std::fs::read_to_string(&path).expect("讀回");
+        assert!(
+            text.contains("iTombstone Pro"),
+            "{}",
+            &text[..80.min(text.len())]
+        );
+        assert!(text.contains("com.example.app"), "事件要寫進去");
+        assert!(value["bytes"].as_u64().unwrap_or(0) > 0);
+
+        // 相對路徑與 .. 都要拒絕
+        for bad in ["relative/dir", "/sdcard/../data"] {
+            let err = daemon
+                .handle(&request("export_logs", json!({"dir": bad})))
+                .expect_err("應拒絕");
+            assert_eq!(err.code, ErrorCode::EExportDirInvalid);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

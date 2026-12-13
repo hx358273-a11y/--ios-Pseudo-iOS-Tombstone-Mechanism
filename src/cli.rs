@@ -76,6 +76,7 @@ pub enum Command {
     Probe { deep: bool },
     Version,
     ResetFailures { package: Option<String> },
+    ExportLogs { dir: String },
 }
 
 impl Command {
@@ -99,6 +100,7 @@ impl Command {
             Command::Probe { .. } => "probe",
             Command::Version => "version",
             Command::ResetFailures { .. } => "reset_failures",
+            Command::ExportLogs { .. } => "export_logs",
         }
     }
 
@@ -156,6 +158,7 @@ pub const USAGE: &str = "\
   unfreeze <package> | unfreeze-all [--force]
   events tail [--lines N]
   probe [--deep] | version | reset-failures [package]
+  export-logs <dir>            # 匯出事件/統計/凍結清單/設定到指定目錄
   dry-run <command> …（等同 --dry-run）";
 
 fn usage_error(message: impl Into<String>) -> AppError {
@@ -210,6 +213,12 @@ pub fn parse(args: &[String]) -> Result<Parsed> {
         "list-whitelist" => {
             expect_no_args(rest, "list-whitelist")?;
             Command::ListWhitelist
+        }
+        "export-logs" => {
+            let dir = one_arg(rest, "export-logs")?;
+            Command::ExportLogs {
+                dir: dir.to_string(),
+            }
         }
         "list-candidates" => {
             if rest.len() > 1 {
@@ -431,6 +440,7 @@ pub fn to_request(command: &Command, id: &str, dry_run: bool) -> Option<Request>
         | Command::ListWhitelist
         | Command::Version
         | Command::Probe { .. } => json!({}),
+        Command::ExportLogs { dir } => json!({ "dir": dir }),
         Command::ListCandidates { query } => match query {
             Some(query) => json!({ "query": query }),
             None => json!({}),
@@ -931,6 +941,20 @@ mod tests {
     }
 
     #[test]
+    fn export_logs_builds_request() {
+        let parsed = parse_ok(&["export-logs", "/sdcard/Download"]);
+        assert_eq!(
+            parsed.command,
+            Command::ExportLogs {
+                dir: "/sdcard/Download".to_string()
+            }
+        );
+        let request = to_request(&parsed.command, "t", false).expect("請求");
+        assert_eq!(request.cmd, "export_logs");
+        assert_eq!(request.args["dir"], json!("/sdcard/Download"));
+    }
+
+    #[test]
     fn offline_commands_have_no_request() {
         assert!(to_request(&Command::Version, "r", false).is_none());
         assert!(to_request(&Command::Probe { deep: false }, "r", false).is_none());
@@ -1034,7 +1058,7 @@ mod tests {
             assert!(value.get(key).is_some(), "缺少 {key}");
         }
         assert_eq!(value["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(value["version_code"], json!(20_003u32));
+        assert_eq!(value["version_code"], json!(20_004u32));
         assert_eq!(value["daemon_schema_version"], json!(2));
     }
 

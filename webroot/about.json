@@ -8,5 +8,5 @@
     "AOSP CachedAppOptimizer（凍結順序與 Quiescing 的參考實作）",
     "KernelSU / APatch / Magisk（root 授權清單格式）"
   ],
-  "version": "2.0.3"
+  "version": "2.0.4"
 }

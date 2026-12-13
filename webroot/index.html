@@ -157,6 +157,20 @@
       </div>
 
       <div class="card">
+        <h2 data-i18n="settings.export_logs">匯出日誌</h2>
+        <p class="muted" data-i18n="settings.export_hint">把事件、統計、凍結清單、設定與日誌尾端寫到指定目錄（需絕對路徑）。</p>
+        <div class="toolbar">
+          <input id="export-dir" class="search" type="text" spellcheck="false" autocomplete="off" value="/sdcard/Download">
+        </div>
+        <div class="row wrap">
+          <button class="btn ghost" data-export-dir="/sdcard/Download" data-i18n="settings.dir_download">下載目錄</button>
+          <button class="btn ghost" data-export-dir="/data/local/tmp" data-i18n="settings.dir_tmp">/data/local/tmp</button>
+          <button id="export-run" class="btn" data-i18n="settings.export_run">匯出</button>
+        </div>
+        <p id="export-result" class="muted" hidden></p>
+      </div>
+
+      <div class="card">
         <h2 data-i18n="settings.diagnostics">診斷與安全</h2>
         <div class="row wrap">
           <button id="diag-probe" class="btn ghost" data-i18n="settings.copy_probe">複製 probe</button>

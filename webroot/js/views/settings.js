@@ -147,6 +147,28 @@
     }
   }
 
+  async function exportLogs() {
+    const input = document.getElementById('export-dir');
+    const out = document.getElementById('export-result');
+    const button = document.getElementById('export-run');
+    if (!input || !out || !button) return;
+    const dir = String(input.value || '').trim();
+    if (!dir) { IT.core.toast(t('common.failed', { msg: 'dir' }), true); return; }
+    button.disabled = true;
+    out.hidden = false;
+    out.textContent = t('common.processing');
+    try {
+      const data = await call(['export-logs', dir], { timeoutMs: 20000 });
+      out.textContent = t('settings.export_done', { path: data.path }) + ' (' + data.bytes + ' B)';
+      IT.core.toast(t('settings.export_done', { path: data.path }));
+    } catch (e) {
+      out.textContent = t('settings.export_failed', { msg: e.message });
+      IT.core.toast(t('settings.export_failed', { msg: e.message }), true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function showEvents() {
     const out = document.getElementById('diag-output');
     if (!out) return;
@@ -227,6 +249,15 @@
       if (open) await loadShield().catch(() => {});
     });
     document.getElementById('update-check').addEventListener('click', () => IT.update.check());
+
+    for (const button of document.querySelectorAll('[data-export-dir]')) {
+      button.addEventListener('click', () => {
+        const input = document.getElementById('export-dir');
+        if (input) input.value = button.dataset.exportDir;
+      });
+    }
+    const exportRun = document.getElementById('export-run');
+    if (exportRun) exportRun.addEventListener('click', exportLogs);
     document.getElementById('diag-events').addEventListener('click', showEvents);
     document.getElementById('diag-probe').addEventListener('click', copyProbe);
     document.getElementById('diag-unfreeze').addEventListener('click', unfreezeAll);
