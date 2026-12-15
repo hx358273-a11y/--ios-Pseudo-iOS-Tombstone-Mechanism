@@ -4,7 +4,14 @@
 # 這裡**不解析 JSON、不啟動 daemon、不 sleep**。
 
 MODDIR=${0%/*}
-STATE="$MODDIR/state"
+# 可寫資料與模組目錄分離：模組更新不會覆蓋 boot_guard／白名單
+DATA=/data/adb/itombstone_pro
+# 舊版相容：若新位置還沒建立、而模組目錄有舊的 state，就沿用舊位置
+if [ -d "$MODDIR/state" ] && [ ! -d "$DATA/state" ]; then
+  STATE="$MODDIR/state"
+else
+  STATE="$DATA/state"
+fi
 GUARD="$STATE/boot_guard"
 MAX_STRIKES=3
 
@@ -27,7 +34,7 @@ NOW=$(date +%s 2>/dev/null)
 [ -z "$NOW" ] && NOW=0
 NOW=$((NOW * 1000))
 
-printf '%s|%s|%s\n' "$COUNT" "$NOW" "2.0.4" > "$GUARD" 2>/dev/null
+printf '%s|%s|%s\n' "$COUNT" "$NOW" "2.0.5" > "$GUARD" 2>/dev/null
 chmod 0600 "$GUARD" 2>/dev/null
 
 # 連續未穩定達門檻 → 留下安全模式標記（daemon 啟動時會讀）

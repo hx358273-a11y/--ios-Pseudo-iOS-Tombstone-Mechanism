@@ -4,11 +4,15 @@
 # 注意：**只解凍記錄在案的 pid**，系統/OEM 凍結的進程一律不碰（I3）。
 
 MODDIR=${0%/*}
+DATA=/data/adb/itombstone_pro
 BIN="$MODDIR/bin/itombstoned"
-STATE="$MODDIR/state/frozen.state"
+STATE="$DATA/state/frozen.state"
+# 舊版相容：state 在模組目錄裡
+[ -f "$STATE" ] || STATE="$MODDIR/state/frozen.state"
 
 # 1) 請 daemon 優雅結束（它會自己 unfreeze_all）
-PIDFILE="$MODDIR/run/itombstoned.pid"
+PIDFILE="$DATA/run/itombstoned.pid"
+[ -f "$PIDFILE" ] || PIDFILE="$MODDIR/run/itombstoned.pid"
 if [ -f "$PIDFILE" ]; then
   PID=$(cat "$PIDFILE" 2>/dev/null)
   case "$PID" in
@@ -35,7 +39,9 @@ if [ -f "$STATE" ] && [ -d /sys/fs/cgroup ]; then
 fi
 
 # 4) 清理狀態與執行期檔案（保留 config/ 讓重新安裝沿用白名單）
-rm -rf "$MODDIR/run" "$MODDIR/logs" 2>/dev/null
-rm -f "$MODDIR/state/frozen.state" "$MODDIR/state/stats.json" "$MODDIR/state/boot_guard" "$MODDIR/state/safe_mode" 2>/dev/null
+rm -rf "$DATA/run" "$DATA/logs" 2>/dev/null
+rm -f "$DATA/state/frozen.state" "$DATA/state/stats.json" "$DATA/state/boot_guard" "$DATA/state/safe_mode" 2>/dev/null
+# 保留 "$DATA/config"（白名單／設定）以便重新安裝沿用；只清舊模組目錄的執行期檔案
+rm -rf "$MODDIR/run" "$MODDIR/logs" "$MODDIR/state" 2>/dev/null
 
 exit 0

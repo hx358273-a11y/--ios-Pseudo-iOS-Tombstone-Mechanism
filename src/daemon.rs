@@ -134,8 +134,17 @@ impl DisablePaths {
 }
 
 /// daemon 會用到的所有路徑（單一真相，測試可用 [`DaemonPaths::under`]）。
+///
+/// **使用者資料不放在模組目錄裡**：KernelSU / Magisk 重新安裝（刷入新版本）時
+/// 會整包替換 `/data/adb/modules/<id>/`，寫在其中的 `whitelist.json` 與
+/// `settings.json` 會全部消失（實機回報：白名單「下次開機就失效」）。
+/// 因此可寫資料放在 `/data/adb/itombstone_pro/`，模組目錄只放唯讀資產。
 #[derive(Debug, Clone)]
 pub struct DaemonPaths {
+    /// 模組目錄（唯讀資產：`protected_core.json`、`webroot/`、`bin/`）。
+    pub module_dir: PathBuf,
+    /// 可寫資料根目錄（`/data/adb/itombstone_pro`）。
+    pub data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub run_dir: PathBuf,
@@ -152,28 +161,39 @@ pub struct DaemonPaths {
 }
 
 impl DaemonPaths {
-    /// 生產環境（`/data/adb/modules/itombstone_pro/...`）。
+    /// 生產環境：模組在 `/data/adb/modules/itombstone_pro`，可寫資料在
+    /// `/data/adb/itombstone_pro`（兩者分離，模組更新不會吃掉使用者設定）。
     pub fn android() -> Self {
-        DaemonPaths::under(Path::new("/data/adb/modules/itombstone_pro"))
+        DaemonPaths::layout(
+            Path::new("/data/adb/modules/itombstone_pro"),
+            Path::new("/data/adb/itombstone_pro"),
+        )
     }
 
-    /// 以任意根目錄建立（測試用）。
+    /// 以任意根目錄建立（測試用；可寫資料與模組同目錄）。
     pub fn under(root: &Path) -> Self {
-        let at = |suffix: &str| root.join(suffix);
+        DaemonPaths::layout(root, root)
+    }
+
+    /// 明確指定模組目錄與可寫資料目錄。
+    pub fn layout(module_dir: &Path, data_dir: &Path) -> Self {
+        let at = |root: &Path, suffix: &str| root.join(suffix);
         DaemonPaths {
-            config_dir: at("config"),
-            state_dir: at("state"),
-            run_dir: at("run"),
-            logs_dir: at("logs"),
-            whitelist: at("config/whitelist.json"),
-            settings: at("config/settings.json"),
-            protected_core: at("config/protected_core.json"),
-            stats: at("state/stats.json"),
-            frozen_state: at("state/frozen.state"),
-            sock: at("run/itombstoned.sock"),
-            pid: at("run/itombstoned.pid"),
-            lock: at("run/itombstoned.lock"),
-            log_file: at("logs/itombstoned.log"),
+            module_dir: module_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            config_dir: at(data_dir, "config"),
+            state_dir: at(data_dir, "state"),
+            run_dir: at(data_dir, "run"),
+            logs_dir: at(data_dir, "logs"),
+            whitelist: at(data_dir, "config/whitelist.json"),
+            settings: at(data_dir, "config/settings.json"),
+            protected_core: at(module_dir, "config/protected_core.json"),
+            stats: at(data_dir, "state/stats.json"),
+            frozen_state: at(data_dir, "state/frozen.state"),
+            sock: at(data_dir, "run/itombstoned.sock"),
+            pid: at(data_dir, "run/itombstoned.pid"),
+            lock: at(data_dir, "run/itombstoned.lock"),
+            log_file: at(data_dir, "logs/itombstoned.log"),
         }
     }
 }

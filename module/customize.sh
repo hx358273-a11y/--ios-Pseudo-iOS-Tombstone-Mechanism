@@ -58,14 +58,27 @@ else
   abort "! 安裝中止"
 fi
 
-# 6) 第一次安裝：寫入預設設定（monitor_only，契約 I5）
-if [ ! -f "$MODPATH/config/settings.json" ]; then
-  cat > "$MODPATH/config/settings.json" <<'JSON'
+# 6) 第一次安裝：在可寫資料目錄寫入預設設定（monitor_only，契約 I5）
+if [ ! -f "$DATA/config/settings.json" ]; then
+  cat > "$DATA/config/settings.json" <<'JSON'
 {"schema_version":2,"mode":"monitor_only","grace_seconds":10}
 JSON
-  chmod 0600 "$MODPATH/config/settings.json"
+  chmod 0600 "$DATA/config/settings.json"
   ui_print "- 已建立預設 settings.json（僅監控模式）"
 fi
+
+# 6.5) 可寫資料目錄（白名單／設定不放在模組目錄，避免更新時被覆蓋）
+DATA=/data/adb/itombstone_pro
+mkdir -p "$DATA/config" "$DATA/state" "$DATA/run" "$DATA/logs" 2>/dev/null
+chmod 0755 "$DATA/config" 2>/dev/null
+chmod 0700 "$DATA/state" "$DATA/run" "$DATA/logs" 2>/dev/null
+# 若是舊版安裝（設定在模組目錄），複製到新位置（不覆蓋已存在的新檔）
+for f in whitelist.json settings.json; do
+  if [ -f "$MODPATH/config/$f" ] && [ ! -f "$DATA/config/$f" ]; then
+    cp "$MODPATH/config/$f" "$DATA/config/$f" 2>/dev/null
+  fi
+done
+[ -f "$DATA/config/settings.json" ] && chmod 0600 "$DATA/config/settings.json" 2>/dev/null
 
 # 7) WebUI 需要可讀
 [ -d "$MODPATH/webroot" ] && chmod -R 0755 "$MODPATH/webroot"

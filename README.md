@@ -83,3 +83,12 @@ You can inspect hardware capabilities and manage the daemon directly via root sh
 This tool is intended for power users and system optimization research. Modifying process scheduling and freezing background applications carries potential risks such as delayed notifications. Use at your own responsibility.
 
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for details.
+
+---
+
+## Changelog (v2.0.5)
+
+* **Fixed whitelist not persisting**: writable data (`whitelist.json`, `settings.json`, `state/`, `run/`, `logs/`) now lives in `/data/adb/itombstone_pro/` instead of the module directory, so reinstalling/updating the module no longer wipes user settings. Legacy files are migrated on first start.
+* **Read-after-write verification**: failing to save the whitelist now reports an error and logs it immediately.
+* **Boot package index**: `cmd package list` can fail right after boot (`PkgCacheStale`); the index is now rebuilt every 3 seconds until complete.
+* **Version**: `v2.0.5` (versionCode 20005).

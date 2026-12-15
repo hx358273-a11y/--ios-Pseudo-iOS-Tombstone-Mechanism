@@ -483,7 +483,43 @@ impl Daemon {
         let after = self.whitelist.toggle(&package, self.now())?;
         self.whitelist
             .save_atomic(&self.paths.whitelist)
-            .map_err(|err| config_io("whitelist.json", err))?;
+            .map_err(|err| {
+                crate::log::error(
+                    "config",
+                    &format!(
+                        "寫入 {} 失敗：{}",
+                        self.paths.whitelist.display(),
+                        err.message
+                    ),
+                );
+                config_io("whitelist.json", err)
+            })?;
+        // 讀回驗證：若檔案系統沒真的寫進去（SELinux／唯讀掛載），這裡就失敗，
+        // 而不是讓 UI 顯示成功、下次開機才發現不見。
+        match crate::config::Whitelist::load(&self.paths.whitelist) {
+            Ok(reloaded) if reloaded.is_protected(&package) == after => {
+                crate::log::info(
+                    "config",
+                    &format!(
+                        "白名單已儲存：{package}={after} → {}（共 {} 筆）",
+                        self.paths.whitelist.display(),
+                        reloaded.apps.len()
+                    ),
+                );
+            }
+            Ok(_) => {
+                return Err(AppError::new(
+                    ErrorCode::EConfigIo,
+                    "whitelist.json 寫入後讀回不一致（檔案可能位於唯讀掛載）",
+                ));
+            }
+            Err(err) => {
+                return Err(AppError::new(
+                    ErrorCode::EConfigIo,
+                    format!("whitelist.json 寫入後無法讀回：{}", err.message),
+                ));
+            }
+        }
         if after {
             self.record_event(
                 crate::model::EventLine::new(
@@ -531,7 +567,24 @@ impl Daemon {
             .set_root_inherit(&package, enabled, self.now())?;
         self.whitelist
             .save_atomic(&self.paths.whitelist)
-            .map_err(|err| config_io("whitelist.json", err))?;
+            .map_err(|err| {
+                crate::log::error(
+                    "config",
+                    &format!(
+                        "寫入 {} 失敗：{}",
+                        self.paths.whitelist.display(),
+                        err.message
+                    ),
+                );
+                config_io("whitelist.json", err)
+            })?;
+        crate::log::info(
+            "config",
+            &format!(
+                "root 繼承已更新：{package}={after} → {}",
+                self.paths.whitelist.display()
+            ),
+        );
         Ok(json!({
             "dry_run": false,
             "package": package,

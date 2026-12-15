@@ -20,11 +20,13 @@ done
 # 開機後延遲 20 秒（等系統服務與 cgroup 佈局穩定）
 sleep 20
 
-mkdir -p "$MODDIR/run" "$MODDIR/state" "$MODDIR/logs" 2>/dev/null
-chmod 0700 "$MODDIR/run" "$MODDIR/state" "$MODDIR/logs" 2>/dev/null
+DATA=/data/adb/itombstone_pro
+mkdir -p "$DATA/run" "$DATA/state" "$DATA/logs" "$DATA/config" 2>/dev/null
+chmod 0700 "$DATA/run" "$DATA/state" "$DATA/logs" 2>/dev/null
+chmod 0755 "$DATA/config" 2>/dev/null
 
 # 日誌過大先清空（避免佔用 /data）
-LOG="$MODDIR/logs/itombstoned.log"
+LOG="$DATA/logs/itombstoned.log"
 if [ -f "$LOG" ]; then
   SIZE=$(wc -c < "$LOG" 2>/dev/null)
   case "$SIZE" in

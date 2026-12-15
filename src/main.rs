@@ -234,6 +234,10 @@ fn run_daemon() -> i32 {
     // daemon 自己不被 lmkd 殺（契約 §9.10.1）。
     let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
 
+    // 舊版把 whitelist.json／settings.json 放在模組目錄裡，模組更新時會被整包替換掉。
+    // 這裡把舊資料搬到新的可寫資料目錄（只搬一次，不覆蓋新資料）。
+    migrate_user_data(&paths);
+
     let shell = RealShell::new(&paths.run_dir);
     let boot_guard_path = paths.state_dir.join("boot_guard");
     let mut boot_guard = BootGuard::load(&boot_guard_path);
@@ -601,10 +605,13 @@ fn main_loop(
             if now >= next_pkg {
                 let source = pkg::AndroidPkgSource::new(shell);
                 let built = pkg::build_index(&source, now);
+                let complete = built.index.is_complete();
                 if let Ok(mut guard) = shared.lock() {
                     guard.pkg = built.index;
                 }
-                next_pkg = now + 60_000;
+                // 開機時 package service 還沒起來（實機日誌：cmd package list 失敗），
+                // 索引會是不完整的 → 3 秒後重試，完整後才拉長到 5 分鐘。
+                next_pkg = now + if complete { 300_000 } else { 3_000 };
             }
             let index = current_index(shared);
             let scan = scan::scan(&procfs, &index, &scan_cfg, now);
@@ -681,6 +688,38 @@ fn cgroup_freeze_capability(root: &std::path::Path) -> Result<std::path::PathBuf
         return Ok(top);
     }
     Err(format!("{} 底下找不到任何 cgroup.freeze", root.display()))
+}
+
+/// 把舊位置（模組目錄內）的使用者資料搬到 `/data/adb/itombstone_pro/`。
+///
+/// 只在「新位置不存在、舊位置存在」時搬；搬完不刪舊檔（保底）。
+fn migrate_user_data(paths: &DaemonPaths) {
+    let pairs = [
+        ("config/whitelist.json", &paths.whitelist),
+        ("config/settings.json", &paths.settings),
+    ];
+    for (relative, destination) in pairs {
+        let source = paths.module_dir.join(relative);
+        if source == *destination || destination.exists() || !source.exists() {
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::copy(&source, destination) {
+            Ok(bytes) => log::info(
+                "config",
+                &format!(
+                    "已遷移 {relative} → {}（{bytes} bytes）",
+                    destination.display()
+                ),
+            ),
+            Err(err) => log::warn(
+                "config",
+                &format!("遷移 {relative} 失敗：{err}（將使用預設值）"),
+            ),
+        }
+    }
 }
 
 fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, AppError> {
@@ -798,6 +837,35 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn migrates_legacy_module_config_to_data_dir() {
+        let root = util::scratch_dir("migrate");
+        let module = root.join("module");
+        let data = root.join("data");
+        std::fs::create_dir_all(module.join("config")).expect("dirs");
+        std::fs::write(
+            module.join("config/whitelist.json"),
+            r#"{"schema_version":2,"apps":{"com.example.app":{"whitelist":true}}}"#,
+        )
+        .expect("old whitelist");
+        let paths = DaemonPaths::layout(&module, &data);
+        migrate_user_data(&paths);
+        assert!(paths.whitelist.exists(), "舊白名單要搬到新位置");
+        let loaded = crate::config::Whitelist::load(&paths.whitelist).expect("載入");
+        assert!(loaded.is_protected("com.example.app"), "內容要保留");
+        // 新位置已存在時不得覆蓋
+        std::fs::write(
+            module.join("config/whitelist.json"),
+            r#"{"schema_version":2,"apps":{"com.other":{"whitelist":true}}}"#,
+        )
+        .expect("old2");
+        migrate_user_data(&paths);
+        let again = crate::config::Whitelist::load(&paths.whitelist).expect("載入");
+        assert!(again.is_protected("com.example.app"));
+        assert!(!again.is_protected("com.other"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
