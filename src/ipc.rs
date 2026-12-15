@@ -64,12 +64,13 @@ impl Request {
 }
 
 /// 只允許唯讀的指令（uid 2000 可用；契約 D13）。
-pub const READ_ONLY_COMMANDS: [&str; 7] = [
+pub const READ_ONLY_COMMANDS: [&str; 8] = [
     "status",
     "list_apps",
     "list_processes",
     "list_protected",
     "list_whitelist",
+    "list_candidates",
     "events_tail",
     "version",
 ];
@@ -482,6 +483,7 @@ mod tests {
             "list_processes",
             "list_protected",
             "list_whitelist",
+            "list_candidates",
             "events_tail",
             "version",
         ] {

@@ -152,8 +152,25 @@
       };
       const timer = setTimeout(() => finish(reject, { code: 'E_IPC_TIMEOUT', message: '逾時' }), timeoutMs);
       window[cbName] = (errno, stdout, stderr) => {
+        // CLI 出錯時會把錯誤 envelope 印到 stdout 並以非零碼退出；這裡必須先試著解析，
+        // 否則前端只會看到「errno 5」而看不到真正的原因（例如安全模式拒絕切換）。
+        const text = String(stdout || '').trim();
+        if (text.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(text);
+            if (errno && parsed && parsed.ok !== false) {
+              finish(reject, {
+                code: 'E_IPC_PROTOCOL',
+                message: String(stderr || 'exit ' + errno)
+              });
+            } else {
+              finish(resolve, parsed);
+            }
+            return;
+          } catch (e) { /* fall through */ }
+        }
         if (errno) finish(reject, { code: 'E_IPC_PROTOCOL', message: String(stderr || 'errno ' + errno) });
-        else parse(stdout);
+        else finish(reject, { code: 'E_JSON_PARSE', message: '無法解析後端輸出' });
       };
       try {
         const cmd = buildCommand(argv);

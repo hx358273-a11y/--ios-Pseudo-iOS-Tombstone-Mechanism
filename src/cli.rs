@@ -77,6 +77,7 @@ pub enum Command {
     Version,
     ResetFailures { package: Option<String> },
     ExportLogs { dir: String },
+    ResetSafeMode,
 }
 
 impl Command {
@@ -101,6 +102,7 @@ impl Command {
             Command::Version => "version",
             Command::ResetFailures { .. } => "reset_failures",
             Command::ExportLogs { .. } => "export_logs",
+            Command::ResetSafeMode => "reset_safe_mode",
         }
     }
 
@@ -159,6 +161,7 @@ pub const USAGE: &str = "\
   events tail [--lines N]
   probe [--deep] | version | reset-failures [package]
   export-logs <dir>            # 匯出事件/統計/凍結清單/設定到指定目錄
+  reset-safe-mode              # 清除安全模式（watchdog／boot_guard 標記）
   dry-run <command> …（等同 --dry-run）";
 
 fn usage_error(message: impl Into<String>) -> AppError {
@@ -213,6 +216,10 @@ pub fn parse(args: &[String]) -> Result<Parsed> {
         "list-whitelist" => {
             expect_no_args(rest, "list-whitelist")?;
             Command::ListWhitelist
+        }
+        "reset-safe-mode" => {
+            expect_no_args(rest, "reset-safe-mode")?;
+            Command::ResetSafeMode
         }
         "export-logs" => {
             let dir = one_arg(rest, "export-logs")?;
@@ -441,6 +448,7 @@ pub fn to_request(command: &Command, id: &str, dry_run: bool) -> Option<Request>
         | Command::Version
         | Command::Probe { .. } => json!({}),
         Command::ExportLogs { dir } => json!({ "dir": dir }),
+        Command::ResetSafeMode => json!({}),
         Command::ListCandidates { query } => match query {
             Some(query) => json!({ "query": query }),
             None => json!({}),
@@ -1058,7 +1066,7 @@ mod tests {
             assert!(value.get(key).is_some(), "缺少 {key}");
         }
         assert_eq!(value["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(value["version_code"], json!(20_005u32));
+        assert_eq!(value["version_code"], json!(20_006u32));
         assert_eq!(value["daemon_schema_version"], json!(2));
     }
 

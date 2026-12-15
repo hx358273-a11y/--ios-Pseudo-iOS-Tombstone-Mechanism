@@ -46,6 +46,7 @@ impl Daemon {
             "unfreeze_all" => self.unfreeze_all_json(request),
             "reset_failures" => self.reset_failures_json(request),
             "export_logs" => self.export_logs_json(request),
+            "reset_safe_mode" => self.reset_safe_mode_json(request),
             other => Err(AppError::new(
                 ErrorCode::EUsage,
                 format!("未知的指令：{other}"),
@@ -704,6 +705,38 @@ impl Daemon {
             "value_before": before,
             "value_after": after,
             "changed": before != Some(after.clone()),
+        }))
+    }
+
+    // ---------------------------------------------------------- safe mode --
+
+    /// 清除安全模式（使用者明確表示「我已排除問題」）。
+    fn reset_safe_mode_json(&mut self, request: &Request) -> Result<Value> {
+        if request.dry_run {
+            return Ok(json!({
+                "dry_run": true,
+                "safe_mode_before": self.safe_mode.map(|r| r.as_str()),
+                "planned_actions": [{ "action": "reset_safe_mode", "would_execute": true }],
+            }));
+        }
+        let before = self.safe_mode.map(|r| r.as_str());
+        self.clear_safe_mode();
+        // 標記檔與 boot_guard 計數一起清：否則下次開機又會進安全模式。
+        let marker = crate::state::SafeModeMarker::new(self.paths.state_dir.join("safe_mode"));
+        let _ = marker.clear();
+        let mut guard = crate::state::BootGuard::load(self.paths.state_dir.join("boot_guard"));
+        if let Err(err) = guard.clear() {
+            crate::log::warn("daemon", &format!("boot_guard 清零失敗：{}", err.message));
+        }
+        crate::log::info(
+            "daemon",
+            &format!("使用者清除安全模式（原：{}）", before.unwrap_or("none")),
+        );
+        Ok(json!({
+            "dry_run": false,
+            "safe_mode_before": before,
+            "safe_mode_after": Value::Null,
+            "mode": self.mode.as_str(),
         }))
     }
 
@@ -1432,6 +1465,31 @@ mod tests {
                 .expect_err("應拒絕");
             assert_eq!(err.code, ErrorCode::EExportDirInvalid);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_safe_mode_clears_flags_and_files() {
+        let (mut daemon, dir) = daemon("reset_safe", "", |_| {});
+        let marker = dir.join("state/safe_mode");
+        std::fs::create_dir_all(dir.join("state")).expect("state");
+        std::fs::write(&marker, "watchdog").expect("marker");
+        std::fs::write(dir.join("state/boot_guard"), "3|1|2.0.6").expect("guard");
+        daemon.enter_safe_mode(crate::state::SafeModeReason::Watchdog);
+        assert!(daemon.is_safe_mode());
+        let err = daemon
+            .handle(&request("set_mode", json!({"mode":"active"})))
+            .expect_err("安全模式必須拒絕");
+        assert_eq!(err.code, ErrorCode::ESafeMode);
+
+        let value = daemon
+            .handle(&request("reset_safe_mode", json!({})))
+            .expect("清除");
+        assert_eq!(value["safe_mode_after"], Value::Null);
+        assert!(!daemon.is_safe_mode());
+        assert!(!marker.exists(), "標記檔要一起清掉");
+        let guard = crate::state::BootGuard::load(dir.join("state/boot_guard"));
+        assert_eq!(guard.count(), 0, "boot_guard 要清零");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

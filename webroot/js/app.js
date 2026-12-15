@@ -119,7 +119,25 @@
       banner.textContent = text;
       box.appendChild(banner);
     };
-    if (daemon.safe_mode) add(t('banner.safe_mode', { reason: daemon.safe_mode_reason || '—' }), true);
+    if (daemon.safe_mode) {
+      add(t('banner.safe_mode', { reason: daemon.safe_mode_reason || '—' }), true);
+      const clear = document.createElement('button');
+      clear.className = 'btn ghost';
+      clear.textContent = t('banner.clear_safe_mode');
+      clear.addEventListener('click', async () => {
+        clear.disabled = true;
+        try {
+          await call(['reset-safe-mode']);
+          IT.core.toast(t('common.success'));
+          await refresh(true);
+        } catch (e) {
+          IT.core.toast(t('common.failed', { msg: e.message }), true);
+          clear.disabled = false;
+        }
+      });
+      const last = box.lastElementChild;
+      if (last && last.classList.contains('banner')) last.appendChild(clear);
+    }
     for (const issue of issues) {
       if (issue.code === 'root_list_unavailable') add(t('banner.root_list_unavailable'), true);
       else if (issue.code === 'oem_freezer_conflict') add(t('banner.oem_conflict'), false);

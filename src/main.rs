@@ -378,6 +378,16 @@ fn run_daemon() -> i32 {
             &format!("偵測到安全模式標記：{}", reason.as_str()),
         );
         daemon.enter_safe_mode(reason);
+        if reason == SafeModeReason::Watchdog {
+            // watchdog 只看門狗一次（例如開機時 dumpsys 太慢）；
+            // 只讓「本次開機」進安全模式，標記消費掉，避免永久卡住。
+            if let Err(err) = marker.clear() {
+                log::warn(
+                    "daemon",
+                    &format!("清除 watchdog 標記失敗：{}", err.message),
+                );
+            }
+        }
     } else if boot_guard.tripped(daemon.settings.boot_guard.max_strikes) {
         log::warn(
             "daemon",
@@ -463,7 +473,7 @@ fn run_daemon() -> i32 {
     let watchdog = watchdog::spawn(
         heartbeat.clone(),
         watchdog::WatchdogConfig {
-            timeout_ms: 10_000,
+            timeout_ms: 20_000,
             ..watchdog::WatchdogConfig::default()
         },
         marker.clone(),
@@ -476,6 +486,8 @@ fn run_daemon() -> i32 {
             ..filter::l5_collector::CollectorConfig::default()
         },
     );
+    // 開機尖峰時 dumpsys 可能很慢；第一次 L5 取樣延後 5 秒。
+    collector.next_allowed_ms = util::now_ms() + 5_000;
     let exit = main_loop(
         &shared,
         &paths,
@@ -562,7 +574,9 @@ fn main_loop(
                 .iter()
                 .map(|entry| (entry.package.clone(), entry.uid))
                 .collect();
+            heartbeat.store(util::mono_ms(), Ordering::SeqCst);
             let result = collector.collect(now, &packages);
+            heartbeat.store(util::mono_ms(), Ordering::SeqCst);
             if let Ok(mut guard) = shared.lock() {
                 guard.l5 = result.snapshot;
                 for issue in result.issues {
@@ -603,8 +617,10 @@ fn main_loop(
         // 主 tick。
         if now >= next_tick {
             if now >= next_pkg {
+                heartbeat.store(util::mono_ms(), Ordering::SeqCst);
                 let source = pkg::AndroidPkgSource::new(shell);
                 let built = pkg::build_index(&source, now);
+                heartbeat.store(util::mono_ms(), Ordering::SeqCst);
                 let complete = built.index.is_complete();
                 if let Ok(mut guard) = shared.lock() {
                     guard.pkg = built.index;
@@ -614,7 +630,9 @@ fn main_loop(
                 next_pkg = now + if complete { 300_000 } else { 3_000 };
             }
             let index = current_index(shared);
+            heartbeat.store(util::mono_ms(), Ordering::SeqCst);
             let scan = scan::scan(&procfs, &index, &scan_cfg, now);
+            heartbeat.store(util::mono_ms(), Ordering::SeqCst);
             top_app = scan.top_app_pids.clone();
             if let Ok(mut guard) = shared.lock() {
                 let actions = guard.tick(now, &scan, &[]);
