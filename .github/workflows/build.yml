@@ -62,15 +62,37 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           ls -l dist/
 
+      - name: Generate update.json (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PYJSON'
+          import json, os, re, sys
+          prop = open("module/module.prop", encoding="utf-8").read()
+          version = re.search(r"^version=(.+)$", prop, re.M).group(1).strip()
+          code = int(re.search(r"^versionCode=(\d+)$", prop, re.M).group(1))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          ref = os.environ["GITHUB_REF_NAME"]
+          zip_url = f"https://github.com/{repo}/releases/download/{ref}/itombstone_pro-{version}.zip"
+          json.dump(
+              {"version": version, "versionCode": code, "zipUrl": zip_url,
+               "changelog": f"iTombstone Pro {version}"},
+              open("dist/update.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          print("update.json:", zip_url)
+          PYJSON
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: itombstone_pro-${{ steps.version.outputs.version }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/update.json
 
       - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist/update.json
           generate_release_notes: true

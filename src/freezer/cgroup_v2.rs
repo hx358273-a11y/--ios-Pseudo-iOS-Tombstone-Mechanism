@@ -99,9 +99,15 @@ impl CgroupV2 {
     /// Android 14+（含 HyperOS/Android 16）把 per-uid cgroup 放在
     /// `/sys/fs/cgroup/apps/uid_<uid>/pid_<pid>`，而不是 `/sys/fs/cgroup/uid_*`。
     pub fn android() -> Self {
-        let root = std::path::Path::new("/sys/fs/cgroup");
-        let base = discover_base(root).unwrap_or_else(|| root.to_path_buf());
-        CgroupV2::new(base, Box::new(RealCgroupIo))
+        // 不能假設 cgroup2 一定掛在 `/sys/fs/cgroup`：Android 11 的裝置（例如
+        // Redmi 10C）可能掛在別的路徑，導致 probe 找得到、這裡卻找不到（實機回報）。
+        // 先用 /proc/self/mountinfo 的真實 cgroup2 掛載點，再退回常見路徑。
+        for root in android_roots() {
+            if let Some(base) = discover_base(&root) {
+                return CgroupV2::new(base, Box::new(RealCgroupIo));
+            }
+        }
+        CgroupV2::new("/sys/fs/cgroup", Box::new(RealCgroupIo))
     }
 
     pub fn root(&self) -> &Path {
@@ -476,6 +482,32 @@ mod tests {
     }
 }
 
+/// 可能的 cgroup2 根目錄：mountinfo 的真實掛載點優先，其次常見路徑。
+pub fn android_roots() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") {
+        if let Some(root) = crate::probe::parse_mountinfo(&text).cgroup2_root {
+            roots.push(std::path::PathBuf::from(root));
+        }
+    }
+    for fallback in [
+        "/sys/fs/cgroup",
+        "/sys/fs/cgroup/apps",
+        "/sys/fs/cgroup/system",
+    ] {
+        let path = std::path::PathBuf::from(fallback);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+/// 在多個候選根目錄中挑出第一個可用的 base（可測試）。
+pub fn pick_base(roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    roots.iter().find_map(|root| discover_base(root))
+}
+
 /// 找出真正包含 `uid_*/pid_*/cgroup.freeze` 的目錄。
 ///
 /// 依序檢查：`<root>`、`<root>/apps`、`<root>/system`。任何一個目錄底下
@@ -560,6 +592,18 @@ mod discover_tests {
             apps.join("uid_10360").join("pid_5555").join(FREEZE_FILE)
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn picks_first_root_with_freeze() {
+        // 第一個 root 是空的 cgroup2 掛載點 → 必須繼續找第二個（實機 Redmi 10C 的情境）。
+        let empty = crate::util::scratch_dir("cg_empty_root");
+        let real = crate::util::scratch_dir("cg_real_root");
+        touch_freeze(&real, 10234, 12001);
+        let picked = pick_base(&[empty.clone(), real.clone()]).expect("要挑到第二個");
+        assert_eq!(picked, real);
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&real);
     }
 
     #[test]

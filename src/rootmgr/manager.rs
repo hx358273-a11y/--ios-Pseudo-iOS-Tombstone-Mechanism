@@ -45,6 +45,9 @@ pub const APATCH_BINS: [&str; 4] = [
 ];
 /// Magisk 管理器的固定包名（官方 App，不會改名）。
 pub const MAGISK_MANAGER_PACKAGE: &str = "com.topjohnwu.magisk";
+/// FolkPatch 的預設管理器包名（`apd` 內建說明：manager identity defaults to
+/// `me.yuki.folk`，並可被 `/data/adb/ap/manager_package` 覆蓋）。
+pub const FOLKPATCH_DEFAULT_MANAGERS: [&str; 2] = ["me.yuki.folk", "me.bmax.apatch"];
 /// 二進位掃描上限（`ksud` 約 3MB，留餘裕）。
 pub const MAX_BINARY_BYTES: u64 = 16 * 1024 * 1024;
 /// 管理包名檔讀取上限。
@@ -304,11 +307,67 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn read_manager_package(path: &Path, installed: &HashMap<String, u32>) -> Option<String> {
     let text = fs::read_string_capped(path, MAX_TEXT_BYTES).ok()?;
     let name = text.trim();
-    if valid_package(name) && installed.contains_key(name) {
+    // 檔案只有 root 可讀（權威來源）；即使當下 installed 對照表不完整，
+    // 也要認出管理器，否則管理器會被當成一般 App 凍結（實機 Redmi 10C 回報）。
+    let _ = installed;
+    if valid_package(name) {
         Some(name.to_string())
     } else {
         None
     }
+}
+
+/// 從 FolkPatch 的 `sui/manager.json` 取出管理器包名。
+///
+/// 格式可能是物件（`{"package": …}`）或陣列；只要找得到合法且已安裝的包名即可。
+pub fn manager_from_json(text: &str, installed: &HashMap<String, u32>) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut collect = |value: &serde_json::Value| {
+            if let Some(text) = value.as_str() {
+                if valid_package(text) {
+                    candidates.push(text.to_string());
+                }
+            }
+        };
+        match &value {
+            serde_json::Value::Object(map) => {
+                for key in [
+                    "package",
+                    "package_name",
+                    "packageName",
+                    "manager",
+                    "pkg",
+                    "name",
+                ] {
+                    if let Some(inner) = map.get(key) {
+                        collect(inner);
+                    }
+                }
+                if let Some(serde_json::Value::Array(items)) = map.get("managers") {
+                    for item in items {
+                        collect(item);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item);
+                }
+            }
+            _ => {}
+        }
+        if let Some(found) = candidates.iter().find(|pkg| installed.contains_key(*pkg)) {
+            return Some(found.clone());
+        }
+        if let Some(found) = candidates.first() {
+            return Some(found.clone());
+        }
+    }
+    // JSON 解析失敗時，退而求其次：抽出已安裝的包名 token。
+    installed_packages_in(text.as_bytes(), installed)
+        .into_iter()
+        .next()
 }
 
 /// 偵測所有管理器。
@@ -375,6 +434,46 @@ pub fn detect_managers(
                     source: ManagerSource::ManagerPackageFile,
                 });
                 break;
+            }
+        }
+        // 2b. FolkPatch：`/data/adb/ap/sui/manager.json`（apd 內建說明所指）
+        if found.is_none() {
+            let manager_json = probe.apatch_dir.join("sui/manager.json");
+            if let Ok(text) = fs::read_string_capped(&manager_json, MAX_TEXT_BYTES) {
+                if let Some(pkg) = manager_from_json(&text, installed) {
+                    found = Some(ManagerInfo {
+                        kind,
+                        brand: if kind == RootKind::FolkPatch {
+                            "folkpatch"
+                        } else {
+                            "apatch"
+                        },
+                        package: pkg,
+                        source: ManagerSource::ManagerPackageFile,
+                    });
+                }
+            }
+        }
+        // 2c. FolkPatch 預設管理器（安裝清單裡有才認）
+        if found.is_none() {
+            for candidate in FOLKPATCH_DEFAULT_MANAGERS {
+                if installed.contains_key(candidate) {
+                    found = Some(ManagerInfo {
+                        kind: if candidate == "me.yuki.folk" {
+                            RootKind::FolkPatch
+                        } else {
+                            kind
+                        },
+                        brand: if candidate == "me.yuki.folk" || kind == RootKind::FolkPatch {
+                            "folkpatch"
+                        } else {
+                            "apatch"
+                        },
+                        package: candidate.to_string(),
+                        source: ManagerSource::DaemonComponent,
+                    });
+                    break;
+                }
             }
         }
         let info = found.or_else(|| {
@@ -540,6 +639,35 @@ mod tests {
         assert_eq!(managers[0].kind, RootKind::Apatch);
         assert_eq!(managers[0].package, "com.example.manager");
         assert_eq!(managers[0].source, ManagerSource::ManagerPackageFile);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_folkpatch_manager_from_sui_json_and_default() {
+        let root = scratch("fp_mgr");
+        std::fs::create_dir_all(root.join("ap/sui")).expect("dirs");
+        let probe = ManagerProbe::under(&root);
+        let mut installed = HashMap::new();
+        installed.insert("me.yuki.folk".to_string(), 10276);
+
+        std::fs::write(
+            root.join("ap/sui/manager.json"),
+            r#"{"package":"me.yuki.folk","uid":10276}"#,
+        )
+        .expect("json");
+        let managers = detect_managers(&probe, &installed, &[]);
+        assert!(
+            managers.iter().any(|m| m.package == "me.yuki.folk"),
+            "{managers:?}"
+        );
+
+        // 沒有 manager.json 時，FolkPatch 預設管理器仍要被認出（Redmi 10C 實機情境）。
+        std::fs::remove_file(root.join("ap/sui/manager.json")).expect("remove");
+        let managers = detect_managers(&probe, &installed, &[]);
+        assert!(
+            managers.iter().any(|m| m.package == "me.yuki.folk"),
+            "{managers:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

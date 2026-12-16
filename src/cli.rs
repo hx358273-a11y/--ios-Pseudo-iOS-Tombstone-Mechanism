@@ -1066,7 +1066,7 @@ mod tests {
             assert!(value.get(key).is_some(), "缺少 {key}");
         }
         assert_eq!(value["version"], json!(env!("CARGO_PKG_VERSION")));
-        assert_eq!(value["version_code"], json!(20_006u32));
+        assert_eq!(value["version_code"], json!(20_007u32));
         assert_eq!(value["daemon_schema_version"], json!(2));
     }
 
